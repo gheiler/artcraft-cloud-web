@@ -287,6 +287,10 @@ pub struct DeployRequest {
     /// True when the user attaches a domain later; the server then uses `<ip>.sslip.io`.
     #[serde(default)]
     pub skip_domain: bool,
+    /// Optional OpenSSH public key (`ssh-ed25519 AAAA... me@laptop`) for `root` on the new
+    /// server. One-click hosts add it through their API, so the host sends no root password.
+    #[serde(default)]
+    pub ssh_key: String,
 }
 
 // Hand-written so the API token can never end up in a log line.
@@ -307,6 +311,7 @@ impl std::fmt::Debug for DeployRequest {
             )
             .field("region", &self.region)
             .field("skip_domain", &self.skip_domain)
+            .field("ssh_key", &(!self.ssh_key.trim().is_empty()))
             .finish()
     }
 }
@@ -344,8 +349,64 @@ impl DeployRequest {
         if !email.is_empty() && !valid_email(email) {
             return Err("That email address does not look right.".into());
         }
+        ssh_public_key(&self.ssh_key)?;
         Ok(())
     }
+}
+
+/// Key types OpenSSH and Hetzner accept.
+const SSH_KEY_TYPES: [&str; 8] = [
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+    "ssh-dss",
+];
+
+/// Checks an OpenSSH public key line and returns it tidied up (`type base64 [comment]`), or
+/// `None` when the field is empty. Catches the usual mistakes: a private key, a fingerprint, or
+/// a key broken over several lines.
+pub fn ssh_public_key(input: &str) -> Result<Option<String>, String> {
+    let k = input.trim();
+    if k.is_empty() {
+        return Ok(None);
+    }
+    if k.contains("PRIVATE KEY") {
+        return Err("That is a private key; never paste it anywhere. Paste the public key instead: the contents of ~/.ssh/id_ed25519.pub (ends in .pub).".into());
+    }
+    let bad = || {
+        Err("That does not look like an SSH public key. It is one line like “ssh-ed25519 AAAAC3… you@laptop”, the contents of ~/.ssh/id_ed25519.pub.".to_string())
+    };
+    if k.lines().count() != 1 || k.len() > 16_384 {
+        return bad();
+    }
+    let mut parts = k.split_whitespace();
+    let (Some(kind), Some(body)) = (parts.next(), parts.next()) else {
+        return bad();
+    };
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    if kind == "ssh-dss" {
+        return Err("DSA keys are no longer accepted by current OpenSSH. Use an ed25519 key: ssh-keygen -t ed25519".into());
+    }
+    if !SSH_KEY_TYPES.contains(&kind)
+        || body.len() < 60
+        || !body.starts_with("AAAA")
+        || !body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        || comment.chars().any(|c| c.is_control())
+        || comment.len() > 200
+    {
+        return bad();
+    }
+    Ok(Some(if comment.is_empty() {
+        format!("{kind} {body}")
+    } else {
+        format!("{kind} {body} {comment}")
+    }))
 }
 
 /// A host name with at least two labels, letters, digits and inner hyphens only.
@@ -879,6 +940,7 @@ mod tests {
             api_token: "super-secret".into(),
             region: None,
             skip_domain: false,
+            ssh_key: String::new(),
         };
         assert!(r.validate().is_ok());
         assert_eq!(r.effective_domain().as_deref(), Some("cloud.example.eu"));
@@ -890,6 +952,49 @@ mod tests {
         assert_eq!(r.effective_domain(), None);
         r.provider = "hostkey".into();
         assert!(r.validate().is_err());
+    }
+
+    #[test]
+    fn ssh_public_keys() {
+        let body = format!("AAAAC3NzaC1lZDI1NTE5AAAAI{}", "x".repeat(43));
+        assert_eq!(ssh_public_key("  ").unwrap(), None);
+        assert_eq!(
+            ssh_public_key(&format!("  ssh-ed25519 {body}   gh@mac \n")).unwrap(),
+            Some(format!("ssh-ed25519 {body} gh@mac"))
+        );
+        assert_eq!(
+            ssh_public_key(&format!("ssh-ed25519 {body}")).unwrap(),
+            Some(format!("ssh-ed25519 {body}"))
+        );
+        let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----";
+        assert!(ssh_public_key(private).unwrap_err().contains("private key"));
+        for bad in [
+            "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+            "ssh-ed25519",
+            "ssh-ed25519 AAAA",
+            "ssh-foo AAAAC3NzaC1lZDI1NTE5AAAAIxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        ] {
+            assert!(ssh_public_key(bad).is_err(), "{bad}");
+        }
+        assert!(ssh_public_key(&format!("ssh-ed25519 {body}\nssh-ed25519 {body}")).is_err());
+        assert!(ssh_public_key(&format!("ssh-ed25519 {body}!")).is_err());
+        assert!(ssh_public_key(&format!("ssh-dss {body}"))
+            .unwrap_err()
+            .contains("ed25519"));
+        let mut r = DeployRequest {
+            provider: "hetzner".into(),
+            mode: DeployMode::Drive,
+            domain: String::new(),
+            email: String::new(),
+            api_token: String::new(),
+            region: None,
+            skip_domain: true,
+            ssh_key: "not a key".into(),
+        };
+        assert!(r.validate().is_err());
+        r.ssh_key = format!("ssh-ed25519 {body}");
+        assert!(r.validate().is_ok());
+        assert!(format!("{r:?}").contains("ssh_key: true"));
     }
 
     #[test]

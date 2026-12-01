@@ -10,6 +10,7 @@ use types::{
     DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
 };
 
+use crate::help::Credentials;
 use crate::verify::VerifyPanel;
 
 #[derive(Clone, PartialEq)]
@@ -78,6 +79,7 @@ pub fn DeployPage() -> impl IntoView {
     let (skip_domain, set_skip_domain) = signal(false);
     let (email, set_email) = signal(String::new());
     let (token, set_token) = signal(String::new());
+    let (ssh_key, set_ssh_key) = signal(String::new());
     let (status, set_status) = signal(Status::Idle);
     let (error, set_error) = signal(None::<String>);
 
@@ -99,6 +101,7 @@ pub fn DeployPage() -> impl IntoView {
         api_token: token.get(),
         region: None,
         skip_domain: skip_domain.get(),
+        ssh_key: ssh_key.get(),
     };
 
     let submit = move |_| {
@@ -469,6 +472,21 @@ pub fn DeployPage() -> impl IntoView {
                                                     on:input=move |ev| set_token.set(event_target_value(&ev))
                                                 />
                                             </label>
+                                            <label class="field-label">
+                                                "SSH public key (optional)"
+                                                <span class="hint">
+                                                    {format!("For logging in to the server as root, e.g. the contents of ~/.ssh/id_ed25519.pub. We add it to your {0} project, so {0} sends no root password. Without one, {0} emails you a root password, and its web console always works.", host.name)}
+                                                </span>
+                                                <textarea
+                                                    class="field mono ssh-key"
+                                                    rows="2"
+                                                    spellcheck="false"
+                                                    autocomplete="off"
+                                                    placeholder="ssh-ed25519 AAAAC3… you@laptop"
+                                                    prop:value=move || ssh_key.get()
+                                                    on:input=move |ev| set_ssh_key.set(event_target_value(&ev))
+                                                ></textarea>
+                                            </label>
                                         }.into_any()
                                     } else {
                                         view! {
@@ -551,6 +569,16 @@ pub fn DeployPage() -> impl IntoView {
                                     <span class="k">"Setup"</span>
                                     <span class="v">{move || selected().setup_label()}</span>
                                 </div>
+                                {move || selected().one_click().then(|| view! {
+                                    <div class="review-row">
+                                        <span class="k">"Root login"</span>
+                                        <span class="v">{move || if ssh_key.get().trim().is_empty() {
+                                            format!("{} emails you a root password", selected().name)
+                                        } else {
+                                            "your SSH key".to_string()
+                                        }}</span>
+                                    </div>
+                                })}
                             </div>
 
                             {move || match status.get() {
@@ -573,7 +601,6 @@ pub fn DeployPage() -> impl IntoView {
                                     let password = job.admin_password.clone().unwrap_or_default();
                                     let custom = !skip_domain.get() && !domain.get().trim().is_empty();
                                     let link = url.clone();
-                                    let pw_copy = password.clone();
                                     view! {
                                         <div class="status-box mt-20">
                                             <div class="status-line">
@@ -592,16 +619,14 @@ pub fn DeployPage() -> impl IntoView {
                                                 {move || if online.get() { "Open " } else { "In 5–10 minutes (the first start downloads the apps) it answers at " }}
                                                 <a href=link.clone() target="_blank" rel="noopener"><b>{link.clone()}</b></a>
                                             </div>
-                                            <div class="secret-box">
-                                                <div class="spread">
-                                                    <b class="small">"Your admin login, shown only here"</b>
-                                                    <button class="button small" on:click=move |_| copy_to_clipboard(pw_copy.clone())>"Copy password"</button>
-                                                </div>
-                                                <div class="mono">"user: " {user} <br /> "password: " {password}</div>
-                                                <div class="tiny muted">
-                                                    "Save it in your password manager now. It is also on the server in /root/artcraft-admin-password.txt; we keep nothing."
-                                                </div>
-                                            </div>
+                                            <Credentials
+                                                url=url.clone()
+                                                ip=ip.clone()
+                                                user=user
+                                                password=password
+                                                ssh_key=!ssh_key.get_untracked().trim().is_empty()
+                                                provider=selected().name.to_string()
+                                            />
                                             {custom.then(|| view! {
                                                 <div>
                                                     <b class="small">"Add these DNS records now"</b>

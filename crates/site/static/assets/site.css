@@ -520,3 +520,7 @@ pre.recipe { max-height: 320px; overflow: auto; margin: 0; padding: var(--space-
 .verify .status-line { flex-wrap: wrap; }
 .dns-full { margin-top: 2px; font-size: 11px; line-height: 1.3; }
 .dns-full code { color: var(--text-2); }
+.login-help { display: grid; gap: var(--space-4); }
+.login-help code, .wait-hints code { font-size: var(--text-12); word-break: break-all; }
+.wait-hints ol { margin: var(--space-8) 0; padding-left: var(--space-20); display: grid; gap: var(--space-4); }
+textarea.field.ssh-key { resize: vertical; min-height: 56px; font-size: var(--text-12); }

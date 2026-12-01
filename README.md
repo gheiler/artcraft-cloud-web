@@ -63,12 +63,18 @@ yet (artcraft-cloud PR #7) it only warns.
 it ends; it is never written to disk or logged (`DeployRequest`'s `Debug` redacts it). Jobs, and
 the generated admin password, stay in memory for an hour and are gone on restart.
 
+**Logins:** the wizard's password is for the artcraftCloud web admin (`admin`), not for SSH. For
+root, the one-click form takes an optional SSH public key (`ssh_key`). It is added to the Hetzner
+project through `/ssh_keys` (an existing copy is reused) and passed as the server's `ssh_keys`, so
+Hetzner sends no root password and leaves root password login off. Without a key, Hetzner emails a
+root password to the account's main address. Hetzner's web console works either way.
+
 ## API
 
 | Route | |
 | --- | --- |
 | `POST /api/cloud-init` | `DeployRequest` JSON -> `{ yaml, url }` |
-| `POST /api/deploy` | `DeployRequest` JSON with `api_token` -> `{ job_id }` (one-click hosts only) |
+| `POST /api/deploy` | `DeployRequest` JSON with `api_token` and an optional `ssh_key` -> `{ job_id }` (one-click hosts only) |
 | `GET /api/deploy/{job_id}` | status: `creating`, `booting`, `installing` (server up), `failed` |
 | `POST /api/dns-records` | `{ domain, mail, ip }` -> `DnsPlan` (`zone`, `note`, `records[]` with relative `name` and `full_name`) |
 | `POST /api/verify` | `VerifyRequest` JSON (`domain`, `skip_domain`, `ipv4`, `ipv6`, `mail`, `dkim_selector`) -> `VerifyReport` (`checks[]` with `state` ok/warn/fail/wait/skip, `found`, `expected`, `fix`; `ready`) |

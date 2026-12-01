@@ -312,8 +312,15 @@ async fn run_hetzner(
 
     let hetzner = Hetzner::with_base(api);
     let name = format!("artcraft-{}", &id[..8]);
+    let mut keys = Vec::new();
+    if let Some(key) = types::ssh_public_key(&req.ssh_key)? {
+        jobs.update(id, |s| {
+            s.detail = Some("Adding your SSH key to the Hetzner project".into())
+        });
+        keys.push(hetzner.ensure_ssh_key(token, &name, &key).await?);
+    }
     let server = hetzner
-        .create_server(token, &name, &user_data, req.region.as_deref())
+        .create_server(token, &name, &user_data, &keys, req.region.as_deref())
         .await?;
     tracing::info!(job = %id, server = server.id, server_type = %server.server_type, location = %server.location, "server created");
     jobs.update(id, |s| {

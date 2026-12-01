@@ -314,3 +314,91 @@ async fn dns_records_api_uses_the_zone() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// A fake Hetzner for a whole one-click run: SSH keys, server create and status.
+async fn fake_hetzner() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let app = Router::new()
+        .route(
+            "/ssh_keys",
+            get(|| async { Json(serde_json::json!({"ssh_keys": [], "meta": {"pagination": {"next_page": null}}})) })
+                .post(|State(seen): State<Arc<Mutex<Vec<serde_json::Value>>>>, Json(b): Json<serde_json::Value>| async move {
+                    seen.lock().unwrap().push(serde_json::json!({"ssh_key_post": b}));
+                    (StatusCode::CREATED, Json(serde_json::json!({"ssh_key": {"id": 77, "public_key": "x"}})))
+                }),
+        )
+        .route(
+            "/servers",
+            post(|State(seen): State<Arc<Mutex<Vec<serde_json::Value>>>>, Json(b): Json<serde_json::Value>| async move {
+                seen.lock().unwrap().push(b);
+                (StatusCode::CREATED, Json(serde_json::json!({
+                    "server": {"id": 5, "status": "initializing", "public_net": {"ipv4": {"ip": "203.0.113.20"}}},
+                    "root_password": null
+                })))
+            }),
+        )
+        .route(
+            "/servers/{id}",
+            get(|| async { Json(serde_json::json!({"server": {"id": 5, "status": "running", "public_net": {"ipv4": {"ip": "203.0.113.20"}}}})) }),
+        )
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), seen)
+}
+
+#[tokio::test]
+async fn one_click_with_an_ssh_key_uploads_it_and_uses_it() {
+    let (api, seen) = fake_hetzner().await;
+    let app = app(Config {
+        hetzner_api: api,
+        ..config()
+    });
+    let key = format!(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{} gh@mac",
+        "k".repeat(43)
+    );
+
+    let mut bad = request("hetzner", "", "tok");
+    bad["ssh_key"] = "-----BEGIN OPENSSH PRIVATE KEY-----".into();
+    let (status, body) = call(&app, "POST", "/api/deploy", Some(bad)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("private key"), "{body}");
+
+    let mut req = request("hetzner", "", "tok");
+    req["ssh_key"] = format!("  {key}\n").into();
+    let (status, body) = call(&app, "POST", "/api/deploy", Some(req)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let accepted: DeployAccepted = serde_json::from_str(&body).unwrap();
+    let mut done = None;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_, body) = call(
+            &app,
+            "GET",
+            &format!("/api/deploy/{}", accepted.job_id),
+            None,
+        )
+        .await;
+        let s: types::JobStatus = serde_json::from_str(&body).unwrap();
+        assert_ne!(s.status, "failed", "{:?}", s.detail);
+        if s.status == "installing" {
+            done = Some(s);
+            break;
+        }
+    }
+    let s = done.expect("reaches installing");
+    assert_eq!(s.ip.as_deref(), Some("203.0.113.20"));
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[0]["ssh_key_post"]["public_key"],
+        serde_json::Value::from(key)
+    );
+    assert_eq!(seen[1]["ssh_keys"], serde_json::json!([77]));
+}
