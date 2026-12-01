@@ -56,9 +56,10 @@ server, 16 at once. Nothing is stored.
 The recipe is the one in artcraft-cloud (`deploy/cloud-init/artcraft-cloud.yaml`), so people who
 install by hand run the same thing. After it changes there, run `scripts/sync-cloud-init.sh`
 (`--check` only compares; `--ref <branch>` or a local checkout path picks the source). CI runs the
-check against the ref in `scripts/cloud-init.ref` (normally `main`; right now
-`feat/mail-out-of-the-box`, artcraft-cloud PR #8, so this branch ships the mail setup; set it back
-to `main` when #8 is merged): drift fails the build, and a ref without the recipe only warns.
+check against the ref in `scripts/cloud-init.ref` (`main`; a branch while a recipe change waits in
+an artcraft-cloud PR, or a release tag such as `v0.2.0` so the wizard hands out exactly that
+release, whose recipe pins the matching image; see artcraft-cloud `docs/releasing.md`): drift
+fails the build, and a ref without the recipe only warns.
 
 **Tokens:** the API token lives only inside the task that creates the server and is dropped when
 it ends; it is never written to disk or logged (`DeployRequest`'s `Debug` redacts it). Jobs, and

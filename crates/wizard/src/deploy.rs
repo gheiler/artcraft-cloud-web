@@ -668,6 +668,12 @@ pub fn DeployPage() -> impl IntoView {
                                         {move || format!("{} RAM · {} disk or more", mode.get().ram(), mode.get().disk())}
                                     </span>
                                 </div>
+                                {move || (mail() && (skip_domain.get() || domain.get().trim().is_empty())).then(|| view! {
+                                    <div class="review-row">
+                                        <span class="k">"Mail"</span>
+                                        <span class="v">"off until you add your own domain"</span>
+                                    </div>
+                                })}
                                 <div class="review-row">
                                     <span class="k">"Setup"</span>
                                     <span class="v">{move || selected().setup_label()}</span>
@@ -730,6 +736,7 @@ pub fn DeployPage() -> impl IntoView {
                                                 ssh_key=!ssh_key.get_untracked().trim().is_empty()
                                                 provider=selected().name.to_string()
                                                 mail=mail()
+                                                domain=custom.then(|| normalize_host(&domain.get_untracked()))
                                                 on_saved=Callback::new(move |_| set_login_saved.set(true))
                                             />
                                             {custom.then(|| view! {
