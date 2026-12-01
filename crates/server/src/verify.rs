@@ -17,7 +17,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use types::{sslip_domain, valid_domain, Check, CheckState, VerifyReport, VerifyRequest};
+use types::{
+    mail_host, sslip_domain, valid_domain, zone_of, Check, CheckState, DnsName, VerifyReport,
+    VerifyRequest,
+};
 
 /// The answer to one DNS question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub trait Probe: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub host: String,
+    /// The DNS zone `host` lives in (`example.co.uk` for `cloud.example.co.uk`).
+    pub zone: String,
     /// False in sslip.io mode.
     pub custom: bool,
     pub ipv4: Ipv4Addr,
@@ -124,6 +129,7 @@ impl Target {
             return Err("The DKIM selector is a short name like 202611e.".into());
         };
         Ok(Target {
+            zone: zone_of(&host),
             host,
             custom,
             ipv4,
@@ -185,8 +191,42 @@ fn join<T: ToString>(v: &[T]) -> String {
     v.iter().map(T::to_string).collect::<Vec<_>>().join(", ")
 }
 
-/// The A record of `name` must be exactly `ip`.
-async fn check_a<D: Dns>(dns: &D, id: &str, name: &str, ip: Ipv4Addr, custom: bool) -> Check {
+/// "name “cloud” (full name “cloud.example.com.”)", or "name “@” (example.com itself)".
+fn where_(n: &DnsName) -> String {
+    if n.is_apex() {
+        format!("name “@” ({} itself, full name “{}”)", n.zone, n.full())
+    } else {
+        format!("name {}", n.describe())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    A,
+    Mx,
+    Txt,
+}
+
+/// The classic mistake: the full name typed into a panel that appends the zone, giving
+/// `cloud.example.com.example.com`. One extra lookup, only when a check failed.
+async fn doubled_hint<D: Dns>(dns: &D, n: &DnsName, kind: Kind) -> Option<String> {
+    let doubled = n.doubled();
+    let found = match kind {
+        Kind::A => matches!(dns.a(&doubled).await, Lookup::Found(_)),
+        Kind::Mx => matches!(dns.mx(&doubled).await, Lookup::Found(_)),
+        Kind::Txt => matches!(dns.txt(&doubled).await, Lookup::Found(_)),
+    };
+    found.then(|| {
+        format!(
+            " We found this record at {doubled} instead: your DNS panel added “.{}” to the full name. Delete it and use the name “{}”.",
+            n.zone, n.relative
+        )
+    })
+}
+
+/// The A record of `n` must be exactly `ip`.
+async fn check_a<D: Dns>(dns: &D, id: &str, n: &DnsName, ip: Ipv4Addr, custom: bool) -> Check {
+    let name = &n.fqdn;
     let label = format!("A record for {name}");
     let expected = Some(ip.to_string());
     match dns.a(name).await {
@@ -207,20 +247,27 @@ async fn check_a<D: Dns>(dns: &D, id: &str, name: &str, ip: Ipv4Addr, custom: bo
             join(&ips),
             expected,
             Some(format!(
-            "At your domain registrar, change the A record for {name} from {} to {ip}. {DNS_WAIT}",
-            join(&ips)
-        )),
-        ),
-        Lookup::Missing if custom => check(
-            id,
-            label,
-            CheckState::Fail,
-            "no record",
-            expected,
-            Some(format!(
-                "At your domain registrar, add an A record: name {name}, value {ip}. {DNS_WAIT}"
+                "In the {} zone, change the A record with {} from {} to {ip}. {DNS_WAIT}",
+                n.zone,
+                where_(n),
+                join(&ips)
             )),
         ),
+        Lookup::Missing if custom => {
+            let hint = doubled_hint(dns, n, Kind::A).await.unwrap_or_default();
+            check(
+                id,
+                label,
+                CheckState::Fail,
+                "no record",
+                expected,
+                Some(format!(
+                    "In the {} zone, add an A record: {}, value {ip}.{hint} {DNS_WAIT}",
+                    n.zone,
+                    where_(n)
+                )),
+            )
+        }
         Lookup::Missing => check(
             id,
             label,
@@ -241,29 +288,40 @@ async fn check_a<D: Dns>(dns: &D, id: &str, name: &str, ip: Ipv4Addr, custom: bo
 }
 
 /// An AAAA record is optional, but a stale one breaks HTTPS for IPv6 visitors and certificates.
-async fn check_aaaa<D: Dns>(dns: &D, name: &str, ipv6: Option<Ipv6Addr>) -> Check {
+async fn check_aaaa<D: Dns>(dns: &D, id: &str, n: &DnsName, ipv6: Option<Ipv6Addr>) -> Check {
+    let name = &n.fqdn;
     let label = format!("AAAA record (IPv6) for {name}");
     let expected = ipv6.map(|ip| ip.to_string());
     match (dns.aaaa(name).await, ipv6) {
-        (Lookup::Missing, _) => check("aaaa", label, CheckState::Ok, "none (IPv4 only, that's fine)", expected, None),
-        (Lookup::Found(ips), Some(ip)) if ips == [ip] => check("aaaa", label, CheckState::Ok, ip.to_string(), expected, None),
-        (Lookup::Found(ips), Some(ip)) => check("aaaa", label, CheckState::Fail, join(&ips), expected, Some(format!(
-            "Change the AAAA record for {name} to {ip}, or delete it. Let's Encrypt and many visitors try IPv6 first, so a wrong AAAA record breaks HTTPS."
+        (Lookup::Missing, _) => check(id, label, CheckState::Ok, "none (IPv4 only, that's fine)", expected, None),
+        (Lookup::Found(ips), Some(ip)) if ips == [ip] => check(id, label, CheckState::Ok, ip.to_string(), expected, None),
+        (Lookup::Found(ips), Some(ip)) => check(id, label, CheckState::Fail, join(&ips), expected, Some(format!(
+            "Change the AAAA record with {} to {ip}, or delete it. Let's Encrypt and many visitors try IPv6 first, so a wrong AAAA record breaks HTTPS.",
+            where_(n)
         ))),
-        (Lookup::Found(ips), None) => check("aaaa", label, CheckState::Warn, join(&ips), None, Some(format!(
-            "Make sure {} is this server's IPv6 address (enter it above to check), or delete the AAAA record. A wrong one breaks HTTPS for IPv6 visitors.",
-            join(&ips)
+        (Lookup::Found(ips), None) => check(id, label, CheckState::Warn, join(&ips), None, Some(format!(
+            "Make sure {} is this server's IPv6 address (enter it above to check), or delete the AAAA record with {}. A wrong one breaks HTTPS for IPv6 visitors.",
+            join(&ips),
+            where_(n)
         ))),
-        (Lookup::Error(e), _) => check("aaaa", label, CheckState::Wait, format!("lookup failed: {e}"), expected, Some(
+        (Lookup::Error(e), _) => check(id, label, CheckState::Wait, format!("lookup failed: {e}"), expected, Some(
             "The DNS lookup did not finish. Check again in a minute.".into(),
         )),
     }
 }
 
-async fn check_mx<D: Dns>(dns: &D, domain: &str, mail_host: &str) -> Check {
+/// For a subdomain, records put on the zone apex by mistake ("@" instead of "cloud").
+fn on_apex_hint(n: &DnsName, what: &str) -> String {
+    format!(
+        " Your {what} is on {} (“@”), but mail for {} needs it on the name “{}”.",
+        n.zone, n.fqdn, n.relative
+    )
+}
+
+async fn check_mx<D: Dns>(dns: &D, n: &DnsName, mail_host: &str) -> Check {
+    let domain = &n.fqdn;
     let label = format!("MX record for {domain}");
-    let expected = Some(format!("10 {mail_host}"));
-    let add = format!("At your registrar, add an MX record: name @ ({domain}), priority 10, value {mail_host}. {DNS_WAIT}");
+    let expected = Some(format!("10 {mail_host}."));
     match dns.mx(domain).await {
         Lookup::Found(mut mx) => {
             mx.sort();
@@ -274,7 +332,8 @@ async fn check_mx<D: Dns>(dns: &D, domain: &str, mail_host: &str) -> Check {
                 .join(", ");
             if !mx.iter().any(|(_, h)| h == mail_host) {
                 check("mx", label, CheckState::Fail, shown, expected, Some(format!(
-                    "Mail for {domain} goes elsewhere. Replace the MX record(s) with priority 10, value {mail_host}. {DNS_WAIT}"
+                    "Mail for {domain} goes elsewhere. Replace the MX record(s) with {} by priority 10, value {mail_host}. (with the trailing dot if your panel asks for a full name). {DNS_WAIT}",
+                    where_(n)
                 )))
             } else if mx.len() > 1 {
                 check("mx", label, CheckState::Warn, shown, expected, Some(format!(
@@ -284,14 +343,21 @@ async fn check_mx<D: Dns>(dns: &D, domain: &str, mail_host: &str) -> Check {
                 check("mx", label, CheckState::Ok, shown, expected, None)
             }
         }
-        Lookup::Missing => check(
-            "mx",
-            label,
-            CheckState::Fail,
-            "no record",
-            expected,
-            Some(add),
-        ),
+        Lookup::Missing => {
+            let mut hint = doubled_hint(dns, n, Kind::Mx).await.unwrap_or_default();
+            if hint.is_empty() && !n.is_apex() {
+                if let Lookup::Found(apex) = dns.mx(&n.zone).await {
+                    if apex.iter().any(|(_, h)| h == mail_host) {
+                        hint = on_apex_hint(n, "MX record");
+                    }
+                }
+            }
+            check("mx", label, CheckState::Fail, "no record", expected, Some(format!(
+                "In the {} zone, add an MX record: {}, priority 10, value {mail_host}.{hint} {DNS_WAIT}",
+                n.zone,
+                where_(n)
+            )))
+        }
         Lookup::Error(e) => check(
             "mx",
             label,
@@ -328,7 +394,14 @@ fn spf_authorizes(record: &str, domain: &str, mail_host: &str, ip: Ipv4Addr) -> 
     }
 }
 
-async fn check_spf<D: Dns>(dns: &D, domain: &str, mail_host: &str, ip: Ipv4Addr) -> Check {
+fn spf_records(txt: &[String]) -> Vec<&String> {
+    txt.iter()
+        .filter(|r| r.to_ascii_lowercase().starts_with("v=spf1"))
+        .collect()
+}
+
+async fn check_spf<D: Dns>(dns: &D, n: &DnsName, mail_host: &str, ip: Ipv4Addr) -> Check {
+    let domain = &n.fqdn;
     let label = format!("SPF (TXT) for {domain}");
     let want = format!("v=spf1 mx a:{mail_host} ~all");
     let expected = Some(want.clone());
@@ -346,14 +419,23 @@ async fn check_spf<D: Dns>(dns: &D, domain: &str, mail_host: &str, ip: Ipv4Addr)
             )
         }
     };
-    let spf: Vec<&String> = records
-        .iter()
-        .filter(|r| r.to_ascii_lowercase().starts_with("v=spf1"))
-        .collect();
+    let spf = spf_records(&records);
     match spf.as_slice() {
-        [] => check("spf", label, CheckState::Fail, "no SPF record", expected, Some(format!(
-            "Add a TXT record: name @ ({domain}), value {want}. Without it, other servers treat your mail as spam."
-        ))),
+        [] => {
+            let mut hint = doubled_hint(dns, n, Kind::Txt).await.unwrap_or_default();
+            if hint.is_empty() && !n.is_apex() {
+                if let Lookup::Found(apex) = dns.txt(&n.zone).await {
+                    if spf_records(&apex).iter().any(|r| r.contains(mail_host)) {
+                        hint = on_apex_hint(n, "SPF record");
+                    }
+                }
+            }
+            check("spf", label, CheckState::Fail, "no SPF record", expected, Some(format!(
+                "In the {} zone, add a TXT record: {}, value {want}. Without it, other servers treat your mail as spam. A subdomain needs its own SPF record; the parent domain's doesn't count.{hint}",
+                n.zone,
+                where_(n)
+            )))
+        }
         [one] => match spf_authorizes(one, domain, mail_host, ip) {
             Some(true) => check("spf", label, CheckState::Ok, one.to_string(), expected, None),
             Some(false) => check("spf", label, CheckState::Fail, one.to_string(), expected, Some(format!(
@@ -363,18 +445,37 @@ async fn check_spf<D: Dns>(dns: &D, domain: &str, mail_host: &str, ip: Ipv4Addr)
                 "This SPF record delegates with include:/redirect=, which we don't follow. Make sure it allows your server, or add “mx”.".into(),
             )),
         },
-        many => check("spf", label, CheckState::Fail, many.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), expected, Some(
-            "There is more than one SPF record, which makes SPF fail. Merge them into a single TXT record.".into(),
-        )),
+        many => check("spf", label, CheckState::Fail, many.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), expected, Some(format!(
+            "There is more than one SPF record with {}, which makes SPF fail. Merge them into a single TXT record.",
+            where_(n)
+        ))),
     }
 }
 
-async fn check_dmarc<D: Dns>(dns: &D, domain: &str) -> Check {
-    let name = format!("_dmarc.{domain}");
+fn dmarc_records(txt: &[String]) -> Vec<&String> {
+    txt.iter()
+        .filter(|r| r.to_ascii_lowercase().starts_with("v=dmarc1"))
+        .collect()
+}
+
+/// `p=quarantine` / `sp=none` from a DMARC record.
+fn dmarc_tag<'a>(record: &'a str, tag: &str) -> Option<&'a str> {
+    record
+        .split(';')
+        .map(str::trim)
+        .find_map(|kv| kv.strip_prefix(&format!("{tag}=")))
+}
+
+async fn check_dmarc<D: Dns>(dns: &D, host: &DnsName) -> Check {
+    let n = DnsName::new(&format!("_dmarc.{}", host.fqdn), &host.zone);
+    let name = &n.fqdn;
     let label = format!("DMARC (TXT) for {name}");
-    let want = format!("v=DMARC1; p=quarantine; rua=mailto:postmaster@{domain}");
+    let want = format!(
+        "v=DMARC1; p=quarantine; rua=mailto:postmaster@{}",
+        host.fqdn
+    );
     let expected = Some(want.clone());
-    let records = match dns.txt(&name).await {
+    let records = match dns.txt(name).await {
         Lookup::Found(t) => t,
         Lookup::Missing => vec![],
         Lookup::Error(e) => {
@@ -388,22 +489,41 @@ async fn check_dmarc<D: Dns>(dns: &D, domain: &str) -> Check {
             )
         }
     };
-    let dmarc: Vec<&String> = records
-        .iter()
-        .filter(|r| r.to_ascii_lowercase().starts_with("v=dmarc1"))
-        .collect();
-    match dmarc.as_slice() {
-        [] => check(
-            "dmarc",
-            label,
-            CheckState::Fail,
-            "no DMARC record",
-            expected,
-            Some(format!(
-                "Add a TXT record: name _dmarc, value {want}. Gmail and Outlook expect one."
-            )),
-        ),
-        [one] if one.to_ascii_lowercase().replace(' ', "").contains("p=") => check(
+    let add = format!(
+        "In the {} zone, add a TXT record: {}, value {want}.",
+        n.zone,
+        where_(&n)
+    );
+    match dmarc_records(&records).as_slice() {
+        [] => {
+            // A subdomain without its own record inherits the organisational domain's policy
+            // (its `sp=` tag, else `p=`). Receivers accept that, so it is a warning, not a failure.
+            if !host.is_apex() {
+                if let Lookup::Found(parent) = dns.txt(&format!("_dmarc.{}", host.zone)).await {
+                    if let Some(rec) = dmarc_records(&parent).first() {
+                        let policy = dmarc_tag(rec, "sp")
+                            .or_else(|| dmarc_tag(rec, "p"))
+                            .unwrap_or("none");
+                        return check("dmarc", label, CheckState::Warn, format!("none; inherits _dmarc.{}: {rec}", host.zone), expected, Some(format!(
+                            "{} has no DMARC record of its own, so it inherits {}'s policy (p={policy} for this subdomain). That works; to set its own policy and reports, {}",
+                            host.fqdn,
+                            host.zone,
+                            add.replacen("In", "in", 1)
+                        )));
+                    }
+                }
+            }
+            let hint = doubled_hint(dns, &n, Kind::Txt).await.unwrap_or_default();
+            check(
+                "dmarc",
+                label,
+                CheckState::Fail,
+                "no DMARC record",
+                expected,
+                Some(format!("{add} Gmail and Outlook expect one.{hint}")),
+            )
+        }
+        [one] if dmarc_tag(one, "p").is_some() => check(
             "dmarc",
             label,
             CheckState::Ok,
@@ -425,20 +545,26 @@ async fn check_dmarc<D: Dns>(dns: &D, domain: &str) -> Check {
             CheckState::Fail,
             "more than one record",
             expected,
-            Some("Keep exactly one v=DMARC1 TXT record.".into()),
+            Some(format!(
+                "Keep exactly one v=DMARC1 TXT record with {}.",
+                where_(&n)
+            )),
         ),
     }
 }
 
-async fn check_dkim<D: Dns>(dns: &D, domain: &str, selector: Option<&str>) -> Check {
+async fn check_dkim<D: Dns>(dns: &D, host: &DnsName, selector: Option<&str>) -> Check {
     let Some(sel) = selector else {
-        return check("dkim", format!("DKIM for {domain}"), CheckState::Skip, "no selector entered", None, Some(
-            "Stalwart creates your DKIM key on first start. Copy the DKIM record from the domain's DNS records in Stalwart's admin, add it at your registrar, then enter its selector (the part before ._domainkey) above.".into(),
-        ));
+        let n = DnsName::new(&format!("<selector>._domainkey.{}", host.fqdn), &host.zone);
+        return check("dkim", format!("DKIM for {}", host.fqdn), CheckState::Skip, "no selector entered", None, Some(format!(
+            "Stalwart creates your DKIM key on first start. Copy the DKIM record from the domain's DNS records in Stalwart's admin and add it as TXT with {} in the {} zone, then enter its selector (the part before ._domainkey) above.",
+            where_(&n),
+            host.zone
+        )));
     };
-    let name = format!("{sel}._domainkey.{domain}");
-    let label = format!("DKIM (TXT) for {name}");
-    match dns.txt(&name).await {
+    let n = DnsName::new(&format!("{sel}._domainkey.{}", host.fqdn), &host.zone);
+    let label = format!("DKIM (TXT) for {}", n.fqdn);
+    match dns.txt(&n.fqdn).await {
         Lookup::Found(t) => {
             let rec = t.join(" ");
             let compact = rec.replace(' ', "");
@@ -468,16 +594,14 @@ async fn check_dkim<D: Dns>(dns: &D, domain: &str, selector: Option<&str>) -> Ch
                 )
             }
         }
-        Lookup::Missing => check(
-            "dkim",
-            label,
-            CheckState::Fail,
-            "no record",
-            None,
-            Some(format!(
-                "Add the TXT record {sel}._domainkey with the value Stalwart shows. {DNS_WAIT}"
-            )),
-        ),
+        Lookup::Missing => {
+            let hint = doubled_hint(dns, &n, Kind::Txt).await.unwrap_or_default();
+            check("dkim", label, CheckState::Fail, "no record", None, Some(format!(
+                "In the {} zone, add the TXT record with {} and the value Stalwart shows.{hint} {DNS_WAIT}",
+                n.zone,
+                where_(&n)
+            )))
+        }
         Lookup::Error(e) => check(
             "dkim",
             label,
@@ -543,17 +667,22 @@ async fn check_https<P: Probe>(probe: &P, host: &str, ip: Ipv4Addr, a_ok: bool) 
 
 /// Runs every check for `t`.
 pub async fn verify<D: Dns, P: Probe>(dns: &D, probe: &P, t: &Target) -> VerifyReport {
-    let mut checks = vec![check_a(dns, "a", &t.host, t.ipv4, t.custom).await];
+    let host = DnsName::new(&t.host, &t.zone);
+    let mut checks = vec![check_a(dns, "a", &host, t.ipv4, t.custom).await];
     if t.custom {
-        checks.push(check_aaaa(dns, &t.host, t.ipv6).await);
+        checks.push(check_aaaa(dns, "aaaa", &host, t.ipv6).await);
     }
     if t.mail && t.custom {
-        let mail_host = format!("mail.{}", t.host);
-        checks.push(check_a(dns, "mail_a", &mail_host, t.ipv4, true).await);
-        checks.push(check_mx(dns, &t.host, &mail_host).await);
-        checks.push(check_spf(dns, &t.host, &mail_host, t.ipv4).await);
-        checks.push(check_dmarc(dns, &t.host).await);
-        checks.push(check_dkim(dns, &t.host, t.dkim_selector.as_deref()).await);
+        let mx_host = mail_host(&t.host);
+        let mail = DnsName::new(&mx_host, &t.zone);
+        checks.push(check_a(dns, "mail_a", &mail, t.ipv4, true).await);
+        if t.ipv6.is_some() || matches!(dns.aaaa(&mx_host).await, Lookup::Found(_)) {
+            checks.push(check_aaaa(dns, "mail_aaaa", &mail, t.ipv6).await);
+        }
+        checks.push(check_mx(dns, &host, &mx_host).await);
+        checks.push(check_spf(dns, &host, &mx_host, t.ipv4).await);
+        checks.push(check_dmarc(dns, &host).await);
+        checks.push(check_dkim(dns, &host, t.dkim_selector.as_deref()).await);
     } else if t.mail {
         checks.push(check("mail", "Mail records".into(), CheckState::Skip, "no domain yet", None, Some(
             "Mail needs your own domain. Attach one later and these checks (MX, SPF, DMARC, DKIM) run here.".into(),
@@ -566,6 +695,7 @@ pub async fn verify<D: Dns, P: Probe>(dns: &D, probe: &P, t: &Target) -> VerifyR
         .any(|c| matches!(c.state, CheckState::Fail | CheckState::Wait));
     VerifyReport {
         host: t.host.clone(),
+        zone: t.zone.clone(),
         url: format!("https://{}", t.host),
         checks,
         ready,
@@ -806,32 +936,55 @@ impl Probe for FakeProbe {
     }
 }
 
-/// Demo answers: a domain containing "ready" passes everything; anything else shows a typical
-/// half-done setup (stale AAAA, missing SPF, certificate pending).
+/// Demo answers: a domain containing "ready" passes everything. Otherwise an apex domain shows a
+/// typical half-done setup (stale AAAA, missing SPF, certificate pending), and a subdomain the
+/// usual subdomain mistakes: mail records on the parent domain, a doubled name
+/// (`mail.cloud.example.com.example.com`) and DMARC inherited from the parent.
 pub fn demo(t: &Target) -> (FakeDns, FakeProbe) {
     let ready = t.host.contains("ready");
+    let sub = t.host != t.zone;
     let mut dns = FakeDns::default();
-    let mail_host = format!("mail.{}", t.host);
+    let mail_host = mail_host(&t.host);
     dns.a.insert(t.host.clone(), vec![t.ipv4]);
-    dns.a.insert(mail_host.clone(), vec![t.ipv4]);
-    if !ready {
+    if ready || !sub {
+        dns.a.insert(mail_host.clone(), vec![t.ipv4]);
+    } else {
+        dns.a
+            .insert(format!("{mail_host}.{}", t.zone), vec![t.ipv4]);
+    }
+    if !ready && !sub {
         dns.aaaa
             .insert(t.host.clone(), vec!["2001:db8::99".parse().unwrap()]);
     }
-    dns.mx.insert(t.host.clone(), vec![(10, mail_host.clone())]);
-    if ready {
+    let mx_on = if ready || !sub { &t.host } else { &t.zone };
+    dns.mx.insert(mx_on.clone(), vec![(10, mail_host.clone())]);
+    if ready || sub {
         dns.txt.insert(
-            t.host.clone(),
+            if ready {
+                t.host.clone()
+            } else {
+                t.zone.clone()
+            },
             vec![format!("v=spf1 mx a:{mail_host} ~all")],
         );
     }
-    dns.txt.insert(
-        format!("_dmarc.{}", t.host),
-        vec![format!(
-            "v=DMARC1; p=quarantine; rua=mailto:postmaster@{}",
-            t.host
-        )],
-    );
+    if ready || !sub {
+        dns.txt.insert(
+            format!("_dmarc.{}", t.host),
+            vec![format!(
+                "v=DMARC1; p=quarantine; rua=mailto:postmaster@{}",
+                t.host
+            )],
+        );
+    } else {
+        dns.txt.insert(
+            format!("_dmarc.{}", t.zone),
+            vec![format!(
+                "v=DMARC1; p=reject; sp=quarantine; rua=mailto:dmarc@{}",
+                t.zone
+            )],
+        );
+    }
     if let Some(sel) = &t.dkim_selector {
         dns.txt.insert(
             format!("{sel}._domainkey.{}", t.host),

@@ -86,13 +86,23 @@ cloud.example.eu {
                                 <tbody>
                                     <tr><td><b>"A"</b></td><td><code>"@"</code></td><td><code>"203.0.113.10"</code></td></tr>
                                     <tr><td><b>"A"</b></td><td><code>"mail"</code></td><td><code>"203.0.113.10"</code></td></tr>
-                                    <tr><td><b>"MX"</b></td><td><code>"@"</code></td><td><code>"10 mail.example.eu"</code></td></tr>
+                                    <tr><td><b>"MX"</b></td><td><code>"@"</code></td><td><code>"10 mail.example.eu."</code></td></tr>
                                     <tr><td><b>"TXT"</b></td><td><code>"@"</code></td><td><code>"v=spf1 mx a:mail.example.eu ~all"</code></td></tr>
                                     <tr><td><b>"TXT"</b></td><td><code>"_dmarc"</code></td><td><code>"v=DMARC1; p=quarantine; rua=mailto:postmaster@example.eu"</code></td></tr>
-                                    <tr><td><b>"TXT"</b></td><td><code>"stalwart._domainkey"</code></td><td><code>"v=DKIM1; ... (printed on first boot)"</code></td></tr>
+                                    <tr><td><b>"TXT"</b></td><td><code>"<selector>._domainkey"</code></td><td><code>"v=DKIM1; ... (from Stalwart's admin after the first start)"</code></td></tr>
                                 </tbody>
                             </table>
                         </div>
+                        <p class="small muted">
+                            "Names are relative to your zone (example.eu); “@” is the zone itself. On a
+                            subdomain such as cloud.example.eu every name gets the subdomain: “cloud”,
+                            “mail.cloud”, MX and SPF on “cloud”, “_dmarc.cloud” and
+                            “<selector>._domainkey.cloud”. Some DNS panels want the full name with a
+                            trailing dot instead (“cloud.example.eu.”); typing the full name into a
+                            relative field creates cloud.example.eu.example.eu. Without its own
+                            “_dmarc.cloud” record, a subdomain inherits the parent domain's DMARC policy.
+                            The wizard shows both forms and checks them for you."
+                        </p>
 
                         <h2 id="mail">"5. Mail and Port 25"</h2>
                         <p>

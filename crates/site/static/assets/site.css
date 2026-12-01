@@ -518,3 +518,5 @@ pre.recipe { max-height: 320px; overflow: auto; margin: 0; padding: var(--space-
   .check-row .badge { justify-self: start; }
 }
 .verify .status-line { flex-wrap: wrap; }
+.dns-full { margin-top: 2px; font-size: 11px; line-height: 1.3; }
+.dns-full code { color: var(--text-2); }

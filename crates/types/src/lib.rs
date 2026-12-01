@@ -476,7 +476,7 @@ impl CheckState {
 /// One line of the verify report.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Check {
-    /// Stable id: `a`, `aaaa`, `mail_a`, `mx`, `spf`, `dmarc`, `dkim`, `mail`, `https`.
+    /// Stable id: `a`, `aaaa`, `mail_a`, `mail_aaaa`, `mx`, `spf`, `dmarc`, `dkim`, `mail`, `https`.
     pub id: String,
     /// e.g. "A record for cloud.example.eu".
     pub label: String,
@@ -496,6 +496,9 @@ pub struct Check {
 pub struct VerifyReport {
     /// The name that was checked (the domain, or `<ip>.sslip.io`).
     pub host: String,
+    /// The DNS zone it lives in (`example.com` for `cloud.example.com`).
+    #[serde(default)]
+    pub zone: String,
     /// `https://<host>`.
     pub url: String,
     pub checks: Vec<Check>,
@@ -515,79 +518,232 @@ impl VerifyReport {
     }
 }
 
-/// DNS records the wizard hands the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DnsRecord {
-    pub kind: &'static str,
-    pub name: String,
-    pub value: String,
-    pub note: &'static str,
+/// The DNS zone (registrable domain) a host name lives in: `cloud.example.co.uk` ->
+/// `example.co.uk`, using the Public Suffix List (feature `psl`, on in the server). Without it,
+/// or for names the list doesn't know, the last two labels.
+pub fn zone_of(host: &str) -> String {
+    let host = normalize_host(host);
+    #[cfg(feature = "psl")]
+    if let Some(zone) = psl::domain_str(&host) {
+        return zone.to_string();
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        host
+    } else {
+        labels[labels.len() - 2..].join(".")
+    }
 }
 
-/// Builds the copy-paste DNS table for a domain.
-pub fn dns_records(domain: &str, mail: bool, ip: &str) -> Vec<DnsRecord> {
+/// Lower-case, trimmed, without the trailing dot.
+pub fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// A record name as DNS panels want it: relative to the zone (`cloud`, `_dmarc.cloud`, `@`) or
+/// fully qualified with the trailing dot (`cloud.example.com.`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsName {
+    /// `cloud.example.com`, no trailing dot.
+    pub fqdn: String,
+    pub zone: String,
+    /// `cloud`, or `@` for the zone apex.
+    pub relative: String,
+}
+
+impl DnsName {
+    pub fn new(fqdn: &str, zone: &str) -> DnsName {
+        let fqdn = normalize_host(fqdn);
+        let zone = normalize_host(zone);
+        let relative = if fqdn == zone {
+            "@".to_string()
+        } else if let Some(r) = fqdn.strip_suffix(&format!(".{zone}")) {
+            r.to_string()
+        } else {
+            // Not inside the zone (shouldn't happen): the full name is the only safe answer.
+            format!("{fqdn}.")
+        };
+        DnsName {
+            fqdn,
+            zone,
+            relative,
+        }
+    }
+
+    /// `cloud.example.com.`
+    pub fn full(&self) -> String {
+        format!("{}.", self.fqdn)
+    }
+
+    pub fn is_apex(&self) -> bool {
+        self.relative == "@"
+    }
+
+    /// "`cloud` (full name `cloud.example.com.`)" — for fix texts.
+    pub fn describe(&self) -> String {
+        format!("“{}” (full name “{}”)", self.relative, self.full())
+    }
+
+    /// What a panel that appends the zone creates when given the full name:
+    /// `cloud.example.com.example.com`.
+    pub fn doubled(&self) -> String {
+        format!("{}.{}", self.fqdn, self.zone)
+    }
+}
+
+/// Explains relative vs. full names, for the DNS table.
+pub fn dns_name_note(host: &str) -> String {
+    let host = normalize_host(host);
+    let zone = zone_of(&host);
+    let name = DnsName::new(&host, &zone);
+    if name.is_apex() {
+        format!(
+            "Add these in the {zone} zone. “@” means {zone} itself; some panels want the full name instead (with the trailing dot: “{zone}.”) or leave the name empty."
+        )
+    } else {
+        format!(
+            "Add these in the {zone} zone. Most panels want the name relative to the zone (“{}”) and add “.{zone}” themselves; others want the full name with a trailing dot (“{}”). Typing the full name into a relative field creates {}, which won't work.",
+            name.relative,
+            name.full(),
+            name.doubled()
+        )
+    }
+}
+
+/// The mail server's host name: `mail.<host>`, the name docs/mail.md in artcraft-cloud uses for
+/// Stalwart's public host (MX target and the IMAP/SMTP name for mail apps).
+pub fn mail_host(host: &str) -> String {
+    format!("mail.{}", normalize_host(host))
+}
+
+/// DNS records the wizard hands the user.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub kind: String,
+    /// Relative to the zone: `cloud`, `_dmarc.cloud`, `@`.
+    pub name: String,
+    /// Fully qualified with the trailing dot: `cloud.example.com.`.
+    pub full_name: String,
+    pub value: String,
+    pub note: String,
+}
+
+/// Builds the copy-paste DNS table for `host` (the drive's address, apex or subdomain).
+/// Mail records go on `host` itself, so addresses are `you@host`.
+pub fn dns_records(host: &str, mail: bool, ip: &str) -> Vec<DnsRecord> {
+    let host = normalize_host(host);
+    let (zone, known) = if host.is_empty() {
+        ("<domain>".to_string(), false)
+    } else {
+        (zone_of(&host), true)
+    };
+    let name = |fqdn: &str| {
+        if known {
+            let n = DnsName::new(fqdn, &zone);
+            (n.relative.clone(), n.full())
+        } else {
+            (fqdn.to_string(), format!("{fqdn}."))
+        }
+    };
+    let host_or = if known {
+        host.clone()
+    } else {
+        "<domain>".to_string()
+    };
+    let ipv4 = if ip.is_empty() {
+        "<server IPv4>".to_string()
+    } else {
+        ip.to_string()
+    };
+    let (n, f) = name(&host_or);
     let mut rows = vec![DnsRecord {
-        kind: "A",
-        name: if domain.is_empty() {
-            "<domain>".to_string()
-        } else {
-            domain.to_string()
-        },
-        value: if ip.is_empty() {
-            "<server IPv4>".to_string()
-        } else {
-            ip.to_string()
-        },
-        note: "Points the drive at your server",
+        kind: "A".into(),
+        name: n,
+        full_name: f,
+        value: ipv4.clone(),
+        note: "Points the drive at your server".into(),
     }];
 
     if mail {
-        let mail_host = if domain.is_empty() {
-            "mail.<domain>".to_string()
-        } else {
-            format!("mail.{domain}")
-        };
+        let mx_host = mail_host(&host_or);
+        let (n, f) = name(&mx_host);
         rows.push(DnsRecord {
-            kind: "A",
-            name: mail_host.clone(),
-            value: if ip.is_empty() {
-                "<server IPv4>".to_string()
+            kind: "A".into(),
+            name: n,
+            full_name: f,
+            value: ipv4,
+            note: "The mail server's name (MX target, IMAP/SMTP host for mail apps)".into(),
+        });
+        let (n, f) = name(&host_or);
+        rows.push(DnsRecord {
+            kind: "MX".into(),
+            name: n.clone(),
+            full_name: f.clone(),
+            value: format!("10 {mx_host}."),
+            note: "Incoming mail for addresses @ this name".into(),
+        });
+        rows.push(DnsRecord {
+            kind: "TXT".into(),
+            name: n,
+            full_name: f,
+            value: format!("v=spf1 mx a:{mx_host} ~all"),
+            note: "SPF — authorises your server to send".into(),
+        });
+        let (n, f) = name(&format!("_dmarc.{host_or}"));
+        rows.push(DnsRecord {
+            kind: "TXT".into(),
+            name: n,
+            full_name: f,
+            value: format!("v=DMARC1; p=quarantine; rua=mailto:postmaster@{host_or}"),
+            note: if known && host != zone {
+                "DMARC — without it, this subdomain inherits the policy of the parent domain's _dmarc record"
             } else {
-                ip.to_string()
-            },
-            note: "Mail + JMAP host",
+                "DMARC — start at quarantine"
+            }
+            .into(),
         });
+        let (n, f) = name(&format!("<selector>._domainkey.{host_or}"));
         rows.push(DnsRecord {
-            kind: "MX",
-            name: "@".to_string(),
-            value: format!("10 {mail_host}"),
-            note: "Incoming mail",
-        });
-        rows.push(DnsRecord {
-            kind: "TXT",
-            name: "@".to_string(),
-            value: format!("v=spf1 mx a:{mail_host} ~all"),
-            note: "SPF — authorises your server to send",
-        });
-        rows.push(DnsRecord {
-            kind: "TXT",
-            name: "_dmarc".to_string(),
-            value: if domain.is_empty() {
-                "v=DMARC1; p=quarantine; rua=mailto:postmaster@<domain>".to_string()
-            } else {
-                format!("v=DMARC1; p=quarantine; rua=mailto:postmaster@{domain}")
-            },
-            note: "DMARC — start at quarantine",
-        });
-        rows.push(DnsRecord {
-            kind: "TXT",
-            name: "<selector>._domainkey".to_string(),
+            kind: "TXT".into(),
+            name: n,
+            full_name: f,
             value: "v=DKIM1; k=rsa; p=<key from Stalwart>".to_string(),
-            note: "DKIM — copy the selector and key from the domain's DNS records in Stalwart's admin after the first start",
+            note: "DKIM — copy the selector and key from the domain's DNS records in Stalwart's admin after the first start".into(),
         });
     }
 
     rows
+}
+
+/// `POST /api/dns-records`: the records for a host, computed on the server (it has the Public
+/// Suffix List, which would double the wizard's Wasm size).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsPlanRequest {
+    pub domain: String,
+    #[serde(default)]
+    pub mail: bool,
+    #[serde(default)]
+    pub ip: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct DnsPlan {
+    pub host: String,
+    pub zone: String,
+    /// Relative vs. full names, see [`dns_name_note`].
+    pub note: String,
+    pub records: Vec<DnsRecord>,
+}
+
+/// The whole table for `host`.
+pub fn dns_plan(host: &str, mail: bool, ip: &str) -> DnsPlan {
+    let host = normalize_host(host);
+    DnsPlan {
+        zone: zone_of(&host),
+        note: dns_name_note(&host),
+        records: dns_records(&host, mail, ip),
+        host,
+    }
 }
 
 #[cfg(test)]
@@ -599,23 +755,91 @@ mod tests {
         let rows = dns_records("cloud.example.eu", false, "203.0.113.10");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, "A");
+        assert_eq!(rows[0].name, "cloud");
+        assert_eq!(rows[0].full_name, "cloud.example.eu.");
         assert_eq!(rows[0].value, "203.0.113.10");
     }
 
+    fn names(rows: &[DnsRecord]) -> Vec<(&str, &str, &str)> {
+        rows.iter()
+            .map(|r| (r.kind.as_str(), r.name.as_str(), r.full_name.as_str()))
+            .collect()
+    }
+
     #[test]
-    fn mail_mode_adds_mx_spf_dmarc_dkim() {
-        let rows = dns_records("example.eu", true, "203.0.113.10");
-        let kinds: Vec<_> = rows.iter().map(|r| r.kind).collect();
-        assert!(kinds.contains(&"MX"));
-        assert_eq!(rows.iter().filter(|r| r.kind == "TXT").count(), 3);
-        let mx = rows.iter().find(|r| r.kind == "MX").unwrap();
-        assert_eq!(mx.value, "10 mail.example.eu");
+    fn apex_records() {
+        let rows = dns_records("Example.EU.", true, "203.0.113.10");
+        assert_eq!(
+            names(&rows),
+            [
+                ("A", "@", "example.eu."),
+                ("A", "mail", "mail.example.eu."),
+                ("MX", "@", "example.eu."),
+                ("TXT", "@", "example.eu."),
+                ("TXT", "_dmarc", "_dmarc.example.eu."),
+                (
+                    "TXT",
+                    "<selector>._domainkey",
+                    "<selector>._domainkey.example.eu."
+                ),
+            ]
+        );
+        assert_eq!(rows[2].value, "10 mail.example.eu.");
+        assert_eq!(rows[3].value, "v=spf1 mx a:mail.example.eu ~all");
+    }
+
+    #[test]
+    fn subdomain_records_are_relative_to_the_zone() {
+        let rows = dns_records("cloud.example.com", true, "203.0.113.10");
+        assert_eq!(
+            names(&rows),
+            [
+                ("A", "cloud", "cloud.example.com."),
+                ("A", "mail.cloud", "mail.cloud.example.com."),
+                ("MX", "cloud", "cloud.example.com."),
+                ("TXT", "cloud", "cloud.example.com."),
+                ("TXT", "_dmarc.cloud", "_dmarc.cloud.example.com."),
+                (
+                    "TXT",
+                    "<selector>._domainkey.cloud",
+                    "<selector>._domainkey.cloud.example.com."
+                ),
+            ]
+        );
+        assert_eq!(rows[2].value, "10 mail.cloud.example.com.");
+        assert!(rows[4].value.ends_with("postmaster@cloud.example.com"));
+        assert!(rows[4].note.contains("inherits"));
+    }
+
+    #[test]
+    #[cfg(feature = "psl")]
+    fn nested_and_multi_part_suffixes() {
+        assert_eq!(zone_of("a.b.example.com"), "example.com");
+        assert_eq!(zone_of("cloud.example.co.uk"), "example.co.uk");
+        assert_eq!(zone_of("example.co.uk"), "example.co.uk");
+        assert_eq!(zone_of("x.y.example.com.au"), "example.com.au");
+        // Unknown TLD: the list's default rule treats the last label as the suffix.
+        assert_eq!(zone_of("cloud.example.notatld"), "example.notatld");
+        let rows = dns_records("a.b.example.com", true, "");
+        assert_eq!(rows[0].name, "a.b");
+        assert_eq!(rows[1].name, "mail.a.b");
+        assert_eq!(rows[4].name, "_dmarc.a.b");
+        let rows = dns_records("cloud.example.co.uk", true, "");
+        assert_eq!(rows[0].name, "cloud");
+        assert_eq!(rows[0].full_name, "cloud.example.co.uk.");
+        assert_eq!(rows[4].full_name, "_dmarc.cloud.example.co.uk.");
+        let n = DnsName::new("cloud.example.co.uk", "example.co.uk");
+        assert_eq!(n.doubled(), "cloud.example.co.uk.example.co.uk");
+        assert!(dns_name_note("cloud.example.co.uk").contains("cloud.example.co.uk.example.co.uk"));
+        assert!(dns_name_note("example.co.uk").contains("“@”"));
     }
 
     #[test]
     fn missing_ip_is_placeheld_not_invented() {
         let rows = dns_records("example.eu", true, "");
         assert_eq!(rows[0].value, "<server IPv4>");
+        let rows = dns_records("", true, "");
+        assert_eq!(rows[0].name, "<domain>");
     }
 
     #[test]

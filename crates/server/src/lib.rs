@@ -97,6 +97,7 @@ pub fn app(config: Config) -> Router {
         .route("/api/deploy", post(deploy))
         .route("/api/deploy/{id}", get(job_status))
         .route("/api/verify", post(verify_server))
+        .route("/api/dns-records", post(dns_records))
         .fallback(not_found)
         .layer(CompressionLayer::new())
         .layer(SetResponseHeaderLayer::if_not_present(
@@ -400,6 +401,22 @@ async fn job_status(State(state): State<AppState>, Path(id): Path<String>) -> Re
         )
             .into_response(),
     }
+}
+
+/// POST /api/dns-records: the table of records for a host (relative + full names), computed here
+/// because the Public Suffix List lives on the server. Pure computation, no lookups.
+async fn dns_records(Json(req): Json<types::DnsPlanRequest>) -> Response {
+    let host = types::normalize_host(&req.domain);
+    if !types::valid_domain(&host) {
+        return bad_request(format!(
+            "“{host}” does not look like a domain name, e.g. cloud.example.eu."
+        ));
+    }
+    let ip = req.ip.trim();
+    if !ip.is_empty() && ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return bad_request("That is not an IPv4 address.");
+    }
+    Json(types::dns_plan(&host, req.mail, ip)).into_response()
 }
 
 /// The address rate limits are counted against.

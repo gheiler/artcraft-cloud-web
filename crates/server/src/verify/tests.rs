@@ -426,3 +426,200 @@ async fn https_probe_reports_untrusted_certificates() {
         h => panic!("expected a TLS failure, got {h:?}"),
     }
 }
+
+/// Everything right for `host` with mail, records only at the host's own names.
+fn good_dns_for(host: &str) -> FakeDns {
+    let mut d = FakeDns::default();
+    let mail = format!("mail.{host}");
+    d.a.insert(host.into(), vec![ip()]);
+    d.a.insert(mail.clone(), vec![ip()]);
+    d.mx.insert(host.into(), vec![(10, mail.clone())]);
+    d.txt
+        .insert(host.into(), vec![format!("v=spf1 mx a:{mail} ~all")]);
+    d.txt.insert(
+        format!("_dmarc.{host}"),
+        vec![format!(
+            "v=DMARC1; p=quarantine; rua=mailto:postmaster@{host}"
+        )],
+    );
+    d.txt.insert(
+        format!("202611e._domainkey.{host}"),
+        vec!["v=DKIM1; k=rsa; p=MIIBIjANBgkq".into()],
+    );
+    d
+}
+
+#[tokio::test]
+async fn subdomains_are_checked_at_their_own_names() {
+    for (host, zone) in [
+        ("example.com", "example.com"),
+        ("cloud.example.com", "example.com"),
+        ("a.b.example.com", "example.com"),
+        ("cloud.example.co.uk", "example.co.uk"),
+        ("example.co.uk", "example.co.uk"),
+    ] {
+        let mut r = req(host, true);
+        r.dkim_selector = "202611e".into();
+        let t = target(&r);
+        assert_eq!(t.zone, zone, "{host}");
+        let report = verify(&good_dns_for(host), &up(), &t).await;
+        assert!(
+            report.checks.iter().all(|c| c.state == CheckState::Ok),
+            "{host}: {report:#?}"
+        );
+        assert_eq!(report.zone, zone);
+        let labels: Vec<_> = report.checks.iter().map(|c| c.label.clone()).collect();
+        assert!(
+            labels.contains(&format!("MX record for {host}")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&format!("DMARC (TXT) for _dmarc.{host}")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&format!("DKIM (TXT) for 202611e._domainkey.{host}")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.contains(&format!("A record for mail.{host}")),
+            "{labels:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn subdomain_fixes_name_relative_and_full() {
+    let mut r = req("cloud.example.co.uk", true);
+    r.dkim_selector = "202611e".into();
+    let report = verify(&FakeDns::default(), &up(), &target(&r)).await;
+    let a = fix(&report, "a");
+    assert!(a.contains("example.co.uk zone"), "{a}");
+    assert!(
+        a.contains("“cloud” (full name “cloud.example.co.uk.”)"),
+        "{a}"
+    );
+    assert!(fix(&report, "mail_a").contains("“mail.cloud”"));
+    assert!(fix(&report, "mx").contains("“cloud”"));
+    assert!(fix(&report, "mx").contains("value mail.cloud.example.co.uk"));
+    assert!(fix(&report, "spf").contains("needs its own SPF record"));
+    assert!(
+        fix(&report, "dmarc").contains("“_dmarc.cloud” (full name “_dmarc.cloud.example.co.uk.”)")
+    );
+    assert!(fix(&report, "dkim").contains("“202611e._domainkey.cloud”"));
+
+    // Apex: "@".
+    let report = verify(
+        &FakeDns::default(),
+        &up(),
+        &target(&req("example.com", false)),
+    )
+    .await;
+    assert!(
+        fix(&report, "a").contains("name “@” (example.com itself"),
+        "{}",
+        fix(&report, "a")
+    );
+
+    // Nested: relative name keeps every label below the zone.
+    let report = verify(
+        &FakeDns::default(),
+        &up(),
+        &target(&req("a.b.example.com", true)),
+    )
+    .await;
+    assert!(fix(&report, "a").contains("“a.b” (full name “a.b.example.com.”)"));
+    assert!(fix(&report, "dmarc").contains("“_dmarc.a.b”"));
+}
+
+#[tokio::test]
+async fn doubled_names_are_spotted() {
+    let mut d = FakeDns::default();
+    d.a.insert("cloud.example.com.example.com".into(), vec![ip()]);
+    d.txt.insert(
+        "_dmarc.cloud.example.com.example.com".into(),
+        vec!["v=DMARC1; p=none".into()],
+    );
+    let report = verify(&d, &up(), &target(&req("cloud.example.com", true))).await;
+    let a = fix(&report, "a");
+    assert_eq!(state(&report, "a"), CheckState::Fail);
+    assert!(a.contains("cloud.example.com.example.com instead"), "{a}");
+    assert!(a.contains("use the name “cloud”"), "{a}");
+    assert!(fix(&report, "dmarc").contains("_dmarc.cloud.example.com.example.com instead"));
+}
+
+#[tokio::test]
+async fn mail_records_on_the_parent_domain_are_spotted() {
+    let mut d = good_dns_for("cloud.example.com");
+    d.mx.remove("cloud.example.com");
+    d.txt.remove("cloud.example.com");
+    d.mx.insert(
+        "example.com".into(),
+        vec![(10, "mail.cloud.example.com".into())],
+    );
+    d.txt.insert(
+        "example.com".into(),
+        vec!["v=spf1 mx a:mail.cloud.example.com ~all".into()],
+    );
+    let report = verify(&d, &up(), &target(&req("cloud.example.com", true))).await;
+    assert_eq!(state(&report, "mx"), CheckState::Fail);
+    assert!(
+        fix(&report, "mx").contains("Your MX record is on example.com"),
+        "{}",
+        fix(&report, "mx")
+    );
+    assert_eq!(state(&report, "spf"), CheckState::Fail);
+    assert!(fix(&report, "spf").contains("Your SPF record is on example.com"));
+}
+
+#[tokio::test]
+async fn subdomain_dmarc_inherits_the_parent_policy() {
+    let mut d = good_dns_for("cloud.example.com");
+    d.txt.remove("_dmarc.cloud.example.com");
+    d.txt.insert(
+        "_dmarc.example.com".into(),
+        vec!["v=DMARC1; p=reject; sp=quarantine".into()],
+    );
+    let t = target(&req("cloud.example.com", true));
+    let report = verify(&d, &up(), &t).await;
+    assert_eq!(state(&report, "dmarc"), CheckState::Warn);
+    let f = fix(&report, "dmarc");
+    assert!(
+        f.contains("inherits example.com's policy (p=quarantine"),
+        "{f}"
+    );
+    assert!(f.contains("“_dmarc.cloud”"), "{f}");
+    assert!(report.ready, "inherited DMARC is acceptable");
+    d.txt.remove("_dmarc.example.com");
+    let report = verify(&d, &up(), &t).await;
+    assert_eq!(state(&report, "dmarc"), CheckState::Fail);
+}
+
+#[tokio::test]
+async fn mail_host_aaaa_is_checked_when_present() {
+    let mut d = good_dns_for("cloud.example.com");
+    d.aaaa.insert(
+        "mail.cloud.example.com".into(),
+        vec!["2001:db8::5".parse().unwrap()],
+    );
+    let report = verify(&d, &up(), &target(&req("cloud.example.com", true))).await;
+    assert_eq!(state(&report, "mail_aaaa"), CheckState::Warn);
+    assert!(fix(&report, "mail_aaaa").contains("“mail.cloud”"));
+    let report = verify(
+        &good_dns_for("cloud.example.com"),
+        &up(),
+        &target(&req("cloud.example.com", true)),
+    )
+    .await;
+    assert!(report.checks.iter().all(|c| c.id != "mail_aaaa"));
+}
+
+#[tokio::test]
+async fn demo_subdomain_scenario() {
+    let t = target(&req("cloud.example.eu", true));
+    let (dns, probe) = demo(&t);
+    let report = verify(&dns, &probe, &t).await;
+    assert!(fix(&report, "mail_a").contains("instead"));
+    assert!(fix(&report, "mx").contains("is on example.eu"));
+    assert_eq!(state(&report, "dmarc"), CheckState::Warn);
+}

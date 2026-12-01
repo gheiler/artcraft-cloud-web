@@ -32,10 +32,19 @@ crates/
    host's "user data" / "cloud-init" box when ordering. The visitor then enters the server's IP
    in the Verify panel.
 4. **Verify (`/api/verify`):** checks the A record (and AAAA if any) against the server's IP,
-   with mail also `mail.<domain>`, MX, SPF, DMARC and (given Stalwart's selector) DKIM, then
+   with mail also `mail.<host>`, MX, SPF, DMARC (`_dmarc.<host>`) and (given Stalwart's selector)
+   DKIM (`<selector>._domainkey.<host>`), then
    `GET https://<host>/healthz`. Each check says what was found, what was expected and how to fix
    it; the wizard re-checks every 15 s until everything passes. In sslip.io mode the mail checks
    are skipped (mail needs a domain).
+
+**Subdomains:** every record lives at the host's own name, so `cloud.example.co.uk` gets
+`cloud`, `mail.cloud`, MX/SPF on `cloud`, `_dmarc.cloud` and `<selector>._domainkey.cloud` in the
+`example.co.uk` zone. The zone comes from the Public Suffix List (`psl`, server-side only, via the
+`types` crate's `psl` feature; `POST /api/dns-records` hands the wizard the table), with both the
+relative and the full name (`cloud.example.co.uk.`). Verify fixes name both, spot a doubled name
+(`cloud.example.co.uk.example.co.uk`) and MX/SPF put on the parent domain by mistake, and report
+a missing `_dmarc.<sub>` as a warning when the parent's DMARC policy applies.
 
 **Verify safety:** HTTP goes only to the IP the visitor entered, pinned for the TLS name, so a
 domain pointing at internal addresses can't be used to reach them; that IP must be public
@@ -61,6 +70,7 @@ the generated admin password, stay in memory for an hour and are gone on restart
 | `POST /api/cloud-init` | `DeployRequest` JSON -> `{ yaml, url }` |
 | `POST /api/deploy` | `DeployRequest` JSON with `api_token` -> `{ job_id }` (one-click hosts only) |
 | `GET /api/deploy/{job_id}` | status: `creating`, `booting`, `installing` (server up), `failed` |
+| `POST /api/dns-records` | `{ domain, mail, ip }` -> `DnsPlan` (`zone`, `note`, `records[]` with relative `name` and `full_name`) |
 | `POST /api/verify` | `VerifyRequest` JSON (`domain`, `skip_domain`, `ipv4`, `ipv6`, `mail`, `dkim_selector`) -> `VerifyReport` (`checks[]` with `state` ok/warn/fail/wait/skip, `found`, `expected`, `fix`; `ready`) |
 | `GET /healthz` | `ok` |
 

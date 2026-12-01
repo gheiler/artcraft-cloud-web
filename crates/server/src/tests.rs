@@ -285,3 +285,32 @@ async fn verify_api_demo_mode() {
     let report: types::VerifyReport = serde_json::from_str(&body).unwrap();
     assert!(!report.ready);
 }
+
+#[tokio::test]
+async fn dns_records_api_uses_the_zone() {
+    let app = app(config());
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/dns-records",
+        Some(serde_json::json!({ "domain": "Cloud.Example.co.uk", "mail": true, "ip": "203.0.113.10" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan: types::DnsPlan = serde_json::from_str(&body).unwrap();
+    assert_eq!(plan.zone, "example.co.uk");
+    let mx = plan.records.iter().find(|r| r.kind == "MX").unwrap();
+    assert_eq!(
+        (mx.name.as_str(), mx.full_name.as_str()),
+        ("cloud", "cloud.example.co.uk.")
+    );
+    assert!(plan.note.contains("cloud.example.co.uk.example.co.uk"));
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/dns-records",
+        Some(serde_json::json!({ "domain": "nope", "mail": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

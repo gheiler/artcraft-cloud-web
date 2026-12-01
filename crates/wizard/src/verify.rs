@@ -153,7 +153,9 @@ pub fn VerifyPanel(
                             view! { <span class="badge primary">"Re-checking every 15 s"</span> }.into_any()
                         }}
                         <b>{format!("{ok} of {total} checks pass")}</b>
-                        <span class="tiny muted">{r.host.clone()}</span>
+                        <span class="tiny muted">
+                            {if r.zone.is_empty() || r.zone == r.host { r.host.clone() } else { format!("{} · zone {}", r.host, r.zone) }}
+                        </span>
                     </div>
                 }
                 .into_any()

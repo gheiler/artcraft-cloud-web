@@ -6,8 +6,8 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use types::{
-    dns_records, CloudInitRecipe, DeployAccepted, DeployMode, DeployRequest, JobStatus, Port25,
-    Tier, HOSTS,
+    normalize_host, CloudInitRecipe, DeployAccepted, DeployMode, DeployRequest, DnsPlan,
+    DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
 };
 
 use crate::verify::VerifyPanel;
@@ -646,6 +646,12 @@ pub fn DeployPage() -> impl IntoView {
                                             <div class="tiny muted">
                                                 "No cloud-init box at your host? On the fresh server, save this as artcraft-cloud.yaml and run: sudo cloud-init single --name write_files --file artcraft-cloud.yaml && sudo bash /opt/artcraft/install.sh"
                                             </div>
+                                            {(!skip_domain.get_untracked() && !domain.get_untracked().trim().is_empty()).then(|| view! {
+                                                <div>
+                                                    <b class="small">"DNS records to add"</b>
+                                                    <DnsTable domain=domain.get_untracked() mail=mail() ip=String::new() />
+                                                </div>
+                                            })}
                                             <VerifyPanel
                                                 domain=domain.get_untracked()
                                                 skip_domain=skip_domain.get_untracked()
@@ -690,28 +696,61 @@ pub fn DeployPage() -> impl IntoView {
     }
 }
 
+/// The records come from `/api/dns-records`: the server knows the Public Suffix List, so
+/// `cloud.example.co.uk` gets names relative to `example.co.uk`.
 #[component]
 fn DnsTable(domain: String, mail: bool, ip: String) -> impl IntoView {
+    let host = normalize_host(&domain);
+    let plan = LocalResource::new(move || {
+        let req = DnsPlanRequest {
+            domain: host.clone(),
+            mail,
+            ip: ip.clone(),
+        };
+        async move {
+            let resp = Request::post("/api/dns-records")
+                .json(&req)
+                .ok()?
+                .send()
+                .await
+                .ok()?;
+            if !resp.ok() {
+                return None;
+            }
+            resp.json::<DnsPlan>().await.ok()
+        }
+    });
     view! {
-        <div class="table-wrap mt-8">
-            <table class="dns-table">
-                <thead>
-                    <tr><th>"Type"</th><th>"Name"</th><th>"Value"</th></tr>
-                </thead>
-                <tbody>
-                    {dns_records(domain.trim(), mail, &ip)
-                        .into_iter()
-                        .map(|r| view! {
-                            <tr>
-                                <td><b>{r.kind}</b></td>
-                                <td><code>{r.name}</code></td>
-                                <td><code>{r.value}</code></td>
-                            </tr>
-                        })
-                        .collect_view()}
-                </tbody>
-            </table>
-        </div>
+        <Suspense fallback=|| view! { <div class="tiny muted mt-8">"Working out the record names…"</div> }>
+            {move || plan.get().map(|p| match p.take() {
+                None => view! { <div class="tiny muted mt-8">"Enter a valid domain to see the DNS records."</div> }.into_any(),
+                Some(plan) => view! {
+                    <div class="note-box info mt-8 tiny"><span class="ico">"ⓘ"</span><span>{plan.note}</span></div>
+                    <div class="table-wrap mt-8">
+                        <table class="dns-table">
+                            <thead>
+                                <tr><th>"Type"</th><th>"Name"</th><th>"Value"</th></tr>
+                            </thead>
+                            <tbody>
+                                {plan.records
+                                    .into_iter()
+                                    .map(|r| view! {
+                                        <tr>
+                                            <td><b>{r.kind}</b></td>
+                                            <td>
+                                                <code>{r.name}</code>
+                                                <div class="dns-full"><span class="muted">"full: "</span><code>{r.full_name}</code></div>
+                                            </td>
+                                            <td><code>{r.value}</code></td>
+                                        </tr>
+                                    })
+                                    .collect_view()}
+                            </tbody>
+                        </table>
+                    </div>
+                }.into_any(),
+            })}
+        </Suspense>
     }
 }
 
