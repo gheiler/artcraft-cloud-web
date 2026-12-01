@@ -12,7 +12,7 @@ pub mod catalog;
 pub mod pages;
 
 /// Where the "buy me a coffee" links point. One place, so it is easy to change.
-pub const TIP_URL: &str = "https://liberapay.com/";
+pub const TIP_URL: &str = "https://liberapay.com/gheiler/donate";
 pub const SOURCE_URL: &str = "https://github.com/gheiler/artcraft-cloud";
 pub const SITE_URL: &str = "https://artcraftcloud.com";
 
@@ -57,7 +57,7 @@ pub fn SiteHeader(#[prop(into)] active: String) -> impl IntoView {
                 </nav>
                 <div class="nav-actions">
                     <a class="tip-pill" href=TIP_URL target="_blank" rel="noopener" title="No fees. Tips keep it going.">
-                        "☕ Tip"
+                        "☕ Donate"
                     </a>
                     <button
                         class="icon-button theme-toggle"
