@@ -8,9 +8,26 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use types::{Check, CheckState, VerifyReport, VerifyRequest};
 
+use crate::help::WaitHints;
+
 const POLL_MS: u32 = 15_000;
-/// 15 s × 60 = 15 minutes of automatic re-checks, enough for a first install.
-const MAX_ROUNDS: u32 = 60;
+/// Automatic re-checks run this long: a first install plus a slow certificate fit comfortably.
+const POLL_FOR_S: f64 = 30.0 * 60.0;
+/// When HTTPS still fails after this long, show what to check.
+const HINTS_AFTER_S: u32 = 5 * 60;
+
+fn now_s() -> f64 {
+    js_sys::Date::now() / 1000.0
+}
+
+/// `45 s`, `6 min`
+fn elapsed_label(s: u32) -> String {
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min", s / 60)
+    }
+}
 
 fn badge(state: CheckState) -> &'static str {
     match state {
@@ -62,6 +79,9 @@ pub fn VerifyPanel(
     let (report, set_report) = signal(None::<VerifyReport>);
     let (error, set_error) = signal(None::<String>);
     let (busy, set_busy) = signal(false);
+    // Seconds since this round of checks started, and whether automatic re-checks have ended.
+    let (waited, set_waited) = signal(0u32);
+    let (stopped, set_stopped) = signal(false);
     // Bumped on every manual "Check now", so an older polling loop stops.
     let (generation, set_generation) = signal(0u32);
     let custom = !skip_domain && !domain.trim().is_empty();
@@ -85,8 +105,11 @@ pub fn VerifyPanel(
         set_generation.update(|g| *g += 1);
         let mine = generation.get_untracked();
         set_error.set(None);
+        set_stopped.set(false);
+        set_waited.set(0);
         spawn_local(async move {
-            for round in 0..MAX_ROUNDS {
+            let started = now_s();
+            loop {
                 if generation.get_untracked() != mine {
                     return;
                 }
@@ -115,13 +138,19 @@ pub fn VerifyPanel(
                         let retry = retryable(&e);
                         set_error.set(Some(e));
                         if !retry {
+                            set_stopped.set(true);
                             return;
                         }
                     }
                 }
-                if round + 1 < MAX_ROUNDS {
-                    TimeoutFuture::new(POLL_MS).await;
+                let waited = now_s() - started;
+                set_waited.set(waited as u32);
+                if waited >= POLL_FOR_S {
+                    set_stopped.set(true);
+                    return;
                 }
+                TimeoutFuture::new(POLL_MS).await;
+                set_waited.set((now_s() - started) as u32);
             }
         });
     };
@@ -147,12 +176,19 @@ pub fn VerifyPanel(
             } else {
                 view! {
                     <div class="status-line">
-                        {move || if busy.get() {
+                        {move || if stopped.get() {
+                            view! { <span class="badge warning">"Stopped re-checking"</span> }.into_any()
+                        } else if busy.get() {
                             view! { <span class="spinner"></span> }.into_any()
                         } else {
                             view! { <span class="badge primary">"Re-checking every 15 s"</span> }.into_any()
                         }}
                         <b>{format!("{ok} of {total} checks pass")}</b>
+                        <span class="tiny muted">{move || if stopped.get() {
+                            format!("after {}; fix what is red, then Check again", elapsed_label(waited.get()))
+                        } else {
+                            format!("checking for {}", elapsed_label(waited.get()))
+                        }}</span>
                         <span class="tiny muted">
                             {if r.zone.is_empty() || r.zone == r.host { r.host.clone() } else { format!("{} · zone {}", r.host, r.zone) }}
                         </span>
@@ -221,6 +257,9 @@ pub fn VerifyPanel(
             </div>
             {move || error.get().map(|e| view! { <div class="error-text">{e}</div> })}
             {summary}
+            {move || report.get().filter(|r| !r.https_ok() && (stopped.get() || waited.get() >= HINTS_AFTER_S)).map(|r| view! {
+                <WaitHints host=r.host.clone() ip=ipv4.get_untracked().trim().to_string() custom=custom />
+            })}
             {move || report.get().map(|r| view! {
                 <ul class="checks">
                     {r.checks.into_iter().map(|c| view! { <CheckRow check=c /> }).collect_view()}
