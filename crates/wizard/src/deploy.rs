@@ -11,6 +11,26 @@ use types::{
 };
 use web_sys::RequestMode;
 
+use crate::help::{Credentials, WaitHints};
+
+/// Browser checks of `https://<host>/healthz`: every 5 s for 30 minutes, the hints after 5.
+const WATCH_EVERY_MS: u32 = 5_000;
+const WATCH_FOR_S: f64 = 30.0 * 60.0;
+const HINTS_AFTER_S: u32 = 5 * 60;
+
+fn now_s() -> f64 {
+    js_sys::Date::now() / 1000.0
+}
+
+/// `6 min`, `45 s`
+fn elapsed_label(s: u32) -> String {
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min", s / 60)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Status {
     Idle,
@@ -87,6 +107,7 @@ pub fn DeployPage() -> impl IntoView {
     let (skip_domain, set_skip_domain) = signal(false);
     let (email, set_email) = signal(String::new());
     let (token, set_token) = signal(String::new());
+    let (ssh_key, set_ssh_key) = signal(String::new());
     let (status, set_status) = signal(Status::Idle);
     let (error, set_error) = signal(None::<String>);
 
@@ -99,6 +120,11 @@ pub fn DeployPage() -> impl IntoView {
     };
 
     let (online, set_online) = signal(false);
+    // Seconds since the browser started waiting for HTTPS, and whether it gave up.
+    let (waited, set_waited) = signal(0u32);
+    let (gave_up, set_gave_up) = signal(false);
+    // Bumped by "Check again", so an older loop stops.
+    let (watch_gen, set_watch_gen) = signal(0u32);
 
     let request = move || DeployRequest {
         provider: selected().id.to_string(),
@@ -108,17 +134,33 @@ pub fn DeployPage() -> impl IntoView {
         api_token: token.get(),
         region: None,
         skip_domain: skip_domain.get(),
+        ssh_key: ssh_key.get(),
     };
 
-    // Watches https://<url>/healthz from the browser until the install finishes.
+    // Watches https://<url>/healthz from the browser until the install finishes. Certificates
+    // and first starts can be slow, so it keeps going for 30 minutes and then offers a retry.
     let watch = move |url: String| {
+        set_watch_gen.update(|g| *g += 1);
+        let mine = watch_gen.get_untracked();
+        set_gave_up.set(false);
+        set_waited.set(0);
         spawn_local(async move {
-            for _ in 0..120 {
+            let start = now_s();
+            loop {
+                if watch_gen.get_untracked() != mine {
+                    return;
+                }
                 if reachable(&url).await {
                     set_online.set(true);
                     return;
                 }
-                TimeoutFuture::new(5000).await;
+                let waited = now_s() - start;
+                set_waited.set(waited as u32);
+                if waited >= WATCH_FOR_S {
+                    set_gave_up.set(true);
+                    return;
+                }
+                TimeoutFuture::new(WATCH_EVERY_MS).await;
             }
         });
     };
@@ -493,6 +535,21 @@ pub fn DeployPage() -> impl IntoView {
                                                     on:input=move |ev| set_token.set(event_target_value(&ev))
                                                 />
                                             </label>
+                                            <label class="field-label">
+                                                "SSH public key (optional)"
+                                                <span class="hint">
+                                                    {format!("For logging in to the server as root, e.g. the contents of ~/.ssh/id_ed25519.pub. We add it to your {0} project, so {0} sends no root password. Without one, {0} emails you a root password, and its web console always works.", host.name)}
+                                                </span>
+                                                <textarea
+                                                    class="field mono ssh-key"
+                                                    rows="2"
+                                                    spellcheck="false"
+                                                    autocomplete="off"
+                                                    placeholder="ssh-ed25519 AAAAC3… you@laptop"
+                                                    prop:value=move || ssh_key.get()
+                                                    on:input=move |ev| set_ssh_key.set(event_target_value(&ev))
+                                                ></textarea>
+                                            </label>
                                         }.into_any()
                                     } else {
                                         view! {
@@ -575,6 +632,16 @@ pub fn DeployPage() -> impl IntoView {
                                     <span class="k">"Setup"</span>
                                     <span class="v">{move || selected().setup_label()}</span>
                                 </div>
+                                {move || selected().one_click().then(|| view! {
+                                    <div class="review-row">
+                                        <span class="k">"Root login"</span>
+                                        <span class="v">{move || if ssh_key.get().trim().is_empty() {
+                                            format!("{} emails you a root password", selected().name)
+                                        } else {
+                                            "your SSH key".to_string()
+                                        }}</span>
+                                    </div>
+                                })}
                             </div>
 
                             {move || match status.get() {
@@ -596,36 +663,59 @@ pub fn DeployPage() -> impl IntoView {
                                     let user = job.admin_user.clone().unwrap_or_else(|| "admin".into());
                                     let password = job.admin_password.clone().unwrap_or_default();
                                     let custom = !skip_domain.get() && !domain.get().trim().is_empty();
+                                    let host = url.trim_start_matches("https://").to_string();
                                     let link = url.clone();
-                                    let pw_copy = password.clone();
+                                    let retry_url = url.clone();
+                                    let hint_host = host.clone();
+                                    let hint_ip = ip.clone();
                                     view! {
                                         <div class="status-box mt-20">
                                             <div class="status-line">
                                                 {move || if online.get() {
                                                     view! { <span class="badge success"><span class="dot"></span>"Online"</span> }.into_any()
+                                                } else if gave_up.get() {
+                                                    view! { <span class="badge warning">"No answer yet"</span> }.into_any()
                                                 } else {
                                                     view! { <span class="spinner"></span> }.into_any()
                                                 }}
-                                                <b>{move || if online.get() { "Your cloud is ready" } else { "Server created, installing artcraftCloud…" }}</b>
+                                                <b>{move || if online.get() {
+                                                    "Your cloud is ready".to_string()
+                                                } else if gave_up.get() {
+                                                    "Still no answer after 30 minutes".to_string()
+                                                } else {
+                                                    format!("Server created, installing artcraftCloud… {}", elapsed_label(waited.get()))
+                                                }}</b>
                                                 <span class="tiny muted">{ip.clone()}</span>
                                             </div>
-                                            {move || (!online.get()).then(|| view! {
+                                            {move || (!online.get() && !gave_up.get()).then(|| view! {
                                                 <div class="progress indeterminate"><div class="progress-bar"></div></div>
                                             })}
                                             <div class="small">
-                                                {move || if online.get() { "Open " } else { "In 2–4 minutes it answers at " }}
+                                                {move || if online.get() { "Open " } else { "In 2–10 minutes it answers at " }}
                                                 <a href=link.clone() target="_blank" rel="noopener"><b>{link.clone()}</b></a>
+                                                {move || (!online.get()).then(|| view! {
+                                                    <span class="tiny muted">{format!(" · this page checks {}/healthz every 5 s", link)}</span>
+                                                })}
                                             </div>
-                                            <div class="secret-box">
-                                                <div class="spread">
-                                                    <b class="small">"Your admin login, shown only here"</b>
-                                                    <button class="button small" on:click=move |_| copy_to_clipboard(pw_copy.clone())>"Copy password"</button>
-                                                </div>
-                                                <div class="mono">"user: " {user} <br /> "password: " {password}</div>
-                                                <div class="tiny muted">
-                                                    "Save it in your password manager now. It is also on the server in /root/artcraft-admin-password.txt; we keep nothing."
-                                                </div>
-                                            </div>
+                                            {move || (!online.get() && (gave_up.get() || waited.get() >= HINTS_AFTER_S)).then(|| view! {
+                                                <WaitHints host=hint_host.clone() ip=hint_ip.clone() custom=custom />
+                                            })}
+                                            {move || (gave_up.get() && !online.get()).then(|| {
+                                                let u = retry_url.clone();
+                                                view! {
+                                                    <div>
+                                                        <button class="button small" on:click=move |_| watch(u.clone())>"Check again"</button>
+                                                    </div>
+                                                }
+                                            })}
+                                            <Credentials
+                                                url=url.clone()
+                                                ip=ip.clone()
+                                                user=user
+                                                password=password
+                                                ssh_key=!ssh_key.get_untracked().trim().is_empty()
+                                                provider=selected().name.to_string()
+                                            />
                                             {custom.then(|| view! {
                                                 <div>
                                                     <b class="small">"Add these DNS records now"</b>

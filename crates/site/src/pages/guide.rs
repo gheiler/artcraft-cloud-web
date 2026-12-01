@@ -55,6 +55,11 @@ ARTCRAFT_MAIL=0                     # 1 also starts Stalwart
                             ". Change a value later in " <code>"/opt/artcraft/.env"</code> " and run "
                             <code>"bash /opt/artcraft/install.sh"</code> " again."
                         </p>
+                        <p>
+                            "That admin login is for the artcraftCloud website, not for SSH. You log in to the
+                            server itself as root with the SSH key or root password your host set up when you
+                            ordered it; if you have neither, use your host's web console."
+                        </p>
 
                         <h2 id="compose">"3. By hand: Docker Compose + Caddy"</h2>
                         <p>

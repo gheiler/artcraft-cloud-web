@@ -33,6 +33,39 @@ struct ApiErrorBody {
 }
 
 #[derive(Deserialize)]
+struct SshKey {
+    id: u64,
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+struct SshKeyEnvelope {
+    ssh_key: SshKey,
+}
+
+#[derive(Deserialize)]
+struct SshKeyPage {
+    ssh_keys: Vec<SshKey>,
+    #[serde(default)]
+    meta: Option<Meta>,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    pagination: Pagination,
+}
+
+#[derive(Deserialize)]
+struct Pagination {
+    next_page: Option<u32>,
+}
+
+/// `type base64`, without the comment, which is how two keys are the same key.
+fn key_id(k: &str) -> String {
+    k.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+}
+
+#[derive(Deserialize)]
 struct ServerEnvelope {
     server: Server,
 }
@@ -80,13 +113,71 @@ impl Hetzner {
         }
     }
 
+    /// The id of `public_key` in the project: reuses it when the project already has it (Hetzner
+    /// refuses the same key twice), otherwise uploads it as `name`.
+    pub async fn ensure_ssh_key(
+        &self,
+        token: &str,
+        name: &str,
+        public_key: &str,
+    ) -> Result<u64, String> {
+        let wanted = key_id(public_key);
+        let mut page = Some(1u32);
+        while let Some(p) = page.filter(|p| *p <= 20) {
+            let resp = self
+                .http
+                .get(format!("{}/ssh_keys?per_page=50&page={p}", self.base))
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| format!("Could not reach Hetzner: {e}"))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(fatal(status.as_u16(), &text));
+            }
+            let list: SshKeyPage = serde_json::from_str(&text)
+                .map_err(|e| format!("Unexpected reply from Hetzner: {e}"))?;
+            if let Some(k) = list
+                .ssh_keys
+                .iter()
+                .find(|k| key_id(&k.public_key) == wanted)
+            {
+                return Ok(k.id);
+            }
+            page = list.meta.and_then(|m| m.pagination.next_page);
+        }
+        let resp = self
+            .http
+            .post(format!("{}/ssh_keys", self.base))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "name": name,
+                "public_key": public_key,
+                "labels": { "created-by": "artcraftcloud" },
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach Hetzner: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(fatal(status.as_u16(), &text));
+        }
+        serde_json::from_str::<SshKeyEnvelope>(&text)
+            .map(|e| e.ssh_key.id)
+            .map_err(|e| format!("Unexpected reply from Hetzner: {e}"))
+    }
+
     /// Creates a server, trying each type and location until Hetzner has capacity.
-    /// `location` pins one location instead of trying all of them.
+    /// `location` pins one location instead of trying all of them. With `ssh_keys`, Hetzner puts
+    /// them on `root` and sends no root password.
     pub async fn create_server(
         &self,
         token: &str,
         name: &str,
         user_data: &str,
+        ssh_keys: &[u64],
         location: Option<&str>,
     ) -> Result<CreatedServer, String> {
         let locations: Vec<&str> = match location {
@@ -97,7 +188,7 @@ impl Hetzner {
         for server_type in SERVER_TYPES {
             for loc in &locations {
                 match self
-                    .try_create(token, name, user_data, server_type, loc)
+                    .try_create(token, name, user_data, ssh_keys, server_type, loc)
                     .await
                 {
                     Ok(server) => return Ok(server),
@@ -117,10 +208,11 @@ impl Hetzner {
         token: &str,
         name: &str,
         user_data: &str,
+        ssh_keys: &[u64],
         server_type: &str,
         location: &str,
     ) -> Result<CreatedServer, Attempt> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "name": name,
             "server_type": server_type,
             "location": location,
@@ -130,6 +222,9 @@ impl Hetzner {
             "labels": { "created-by": "artcraftcloud" },
             "public_net": { "enable_ipv4": true, "enable_ipv6": true },
         });
+        if !ssh_keys.is_empty() {
+            body["ssh_keys"] = serde_json::json!(ssh_keys);
+        }
         let resp = self
             .http
             .post(format!("{}/servers", self.base))
@@ -186,6 +281,17 @@ impl Hetzner {
 impl Default for Hetzner {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The user-facing message for a failed call outside server creation.
+fn fatal(status: u16, text: &str) -> String {
+    let (code, message) = match serde_json::from_str::<ApiError>(text) {
+        Ok(e) => (e.error.code, e.error.message),
+        Err(_) => (status.to_string(), text.chars().take(200).collect()),
+    };
+    match classify(status, &code, &message) {
+        Attempt::Fatal(m) | Attempt::Unavailable(m) => m,
     }
 }
 
@@ -257,7 +363,7 @@ mod tests {
     async fn falls_through_types_and_locations_until_one_has_capacity() {
         let (base, seen) = mock(4).await;
         let server = Hetzner::with_base(&base)
-            .create_server("good", "acc-test", "#cloud-config\n", None)
+            .create_server("good", "acc-test", "#cloud-config\n", &[], None)
             .await
             .unwrap();
         assert_eq!(server.id, 42);
@@ -271,13 +377,78 @@ mod tests {
         assert_eq!(seen.len(), 5);
         assert_eq!(seen[0]["image"], "ubuntu-24.04");
         assert_eq!(seen[0]["user_data"], "#cloud-config\n");
+        assert!(seen[0].get("ssh_keys").is_none());
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_are_passed_to_the_server() {
+        let (base, seen) = mock(0).await;
+        Hetzner::with_base(&base)
+            .create_server("good", "acc-test", "", &[7], None)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap()[0]["ssh_keys"], serde_json::json!([7]));
+    }
+
+    /// A fake `/ssh_keys` with one key on page 2 and a POST that records what it got.
+    async fn key_mock() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        use axum::extract::Query;
+        use axum::routing::get;
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/ssh_keys",
+                get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                    let page = q.get("page").map(String::as_str).unwrap_or("1");
+                    Json(if page == "1" {
+                        serde_json::json!({"ssh_keys": [{"id": 1, "public_key": "ssh-rsa AAAAother laptop"}],
+                                           "meta": {"pagination": {"next_page": 2}}})
+                    } else {
+                        serde_json::json!({"ssh_keys": [{"id": 2, "public_key": "ssh-ed25519 AAAAknown old-comment"}],
+                                           "meta": {"pagination": {"next_page": null}}})
+                    })
+                })
+                .post(
+                    |State(posted): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        posted.lock().unwrap().push(body);
+                        (StatusCode::CREATED, Json(serde_json::json!({"ssh_key": {"id": 9, "public_key": "x"}})))
+                    },
+                ),
+            )
+            .with_state(posted.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), posted)
+    }
+
+    #[tokio::test]
+    async fn an_existing_ssh_key_is_reused_and_a_new_one_uploaded() {
+        let (base, posted) = key_mock().await;
+        let h = Hetzner::with_base(&base);
+        // Same key, other comment: Hetzner would refuse a duplicate, so reuse id 2.
+        assert_eq!(
+            h.ensure_ssh_key("t", "artcraft-x", "ssh-ed25519 AAAAknown gh@mac")
+                .await,
+            Ok(2)
+        );
+        assert!(posted.lock().unwrap().is_empty());
+        assert_eq!(
+            h.ensure_ssh_key("t", "artcraft-x", "ssh-ed25519 AAAAnew gh@mac")
+                .await,
+            Ok(9)
+        );
+        let posted = posted.lock().unwrap();
+        assert_eq!(posted[0]["name"], "artcraft-x");
+        assert_eq!(posted[0]["public_key"], "ssh-ed25519 AAAAnew gh@mac");
     }
 
     #[tokio::test]
     async fn a_bad_token_stops_at_once() {
         let (base, seen) = mock(0).await;
         let err = Hetzner::with_base(&base)
-            .create_server("bad", "acc-test", "", None)
+            .create_server("bad", "acc-test", "", &[], None)
             .await
             .unwrap_err();
         assert!(err.contains("did not accept the API token"), "{err}");
