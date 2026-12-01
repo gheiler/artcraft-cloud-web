@@ -6,6 +6,8 @@ use site::{SiteFooter, SiteHeader};
 
 mod deploy;
 mod help;
+mod saved;
+mod verify;
 
 #[component]
 pub fn App() -> impl IntoView {

@@ -4,5 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+psl = { version = "2.1.268", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[features]
+# The Public Suffix List for zone_of(); ~250 KB gzipped, so server only.
+psl = ["dep:psl"]
