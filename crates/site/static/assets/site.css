@@ -524,3 +524,7 @@ pre.recipe { max-height: 320px; overflow: auto; margin: 0; padding: var(--space-
 .login-help code, .wait-hints code { font-size: var(--text-12); word-break: break-all; }
 .wait-hints ol { margin: var(--space-8) 0; padding-left: var(--space-20); display: grid; gap: var(--space-4); }
 textarea.field.ssh-key { resize: vertical; min-height: 56px; font-size: var(--text-12); }
+.row-gap { display: inline-flex; gap: var(--space-8); flex-wrap: wrap; }
+.saved-note { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; padding-top: var(--space-8); border-top: 1px solid var(--line); }
+.saved-note span { flex: 1 1 280px; }
+.wizard-notice { margin: 0 auto var(--space-16); max-width: 960px; }

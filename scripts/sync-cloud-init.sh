@@ -3,24 +3,27 @@
 # gheiler/artcraft-cloud (deploy/cloud-init/artcraft-cloud.yaml), so one-click deploys, pasted
 # recipes and manual installs all run the same script.
 #
-#   scripts/sync-cloud-init.sh                         # copy from GitHub, branch main
+#   scripts/sync-cloud-init.sh                         # copy from GitHub, ref in scripts/cloud-init.ref
 #   scripts/sync-cloud-init.sh --ref feat/vps-cloud-init
 #   scripts/sync-cloud-init.sh ../artcraft-cloud       # copy from a local checkout
 #   scripts/sync-cloud-init.sh --check [--ref R | DIR] # only compare; exit 1 if they differ
 #
+# scripts/cloud-init.ref names the default ref (normally "main"; a branch while a recipe change
+# waits in an artcraft-cloud PR, so CI compares against that PR; put it back to main after merge).
 # Exit codes: 0 in sync / copied, 1 differs (--check), 2 the source has no recipe (yet).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dest=crates/server/templates/artcraft-cloud.yaml
 repo=gheiler/artcraft-cloud
-ref=main
+ref=$(tr -d ' \n' <scripts/cloud-init.ref 2>/dev/null || true)
+ref=${ref:-main}
 local_dir=
 check=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check=1 ;;
     --ref) ref=${2:?--ref needs a branch, tag or commit}; shift ;;
-    -h | --help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
     *) local_dir=$1 ;;
   esac
   shift

@@ -50,6 +50,10 @@ async fn pages_are_server_rendered_html() {
         assert!(html.contains(needle), "{path} should contain {needle}");
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/site.css\">"));
         assert!(!html.contains(".wasm"), "{path} must not load Wasm");
+        assert!(
+            html.contains("https://github.com/gheiler/artcraft-cloud/issues/new/choose"),
+            "{path} needs the bug report link"
+        );
     }
     let (status, html) = call(&app, "GET", "/nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

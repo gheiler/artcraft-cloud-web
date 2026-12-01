@@ -1,5 +1,7 @@
 //! Types shared by the marketing server and the WASM wizard.
 
+pub mod saved;
+
 use serde::{Deserialize, Serialize};
 
 /// What the user wants to run on their server.

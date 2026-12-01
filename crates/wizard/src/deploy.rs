@@ -5,12 +5,14 @@ use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use types::saved::{SavedPhase, SavedWizard, SAVED_VERSION};
 use types::{
     normalize_host, CloudInitRecipe, DeployAccepted, DeployMode, DeployRequest, DnsPlan,
     DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
 };
 
 use crate::help::Credentials;
+use crate::saved;
 use crate::verify::VerifyPanel;
 
 #[derive(Clone, PartialEq)]
@@ -71,17 +73,53 @@ fn copy_to_clipboard(text: String) {
 
 #[component]
 pub fn DeployPage() -> impl IntoView {
-    let (step, set_step) = signal(1u8);
-    let (mode, set_mode) = signal(DeployMode::Drive);
-    let (provider_id, set_provider_id) = signal("hetzner");
+    // Progress is kept in this browser's localStorage (never the API token), so a refresh
+    // resumes: `/deploy` restores the draft, `/deploy?d=<id>` a run that was deployed.
+    let boot = saved::boot();
+    let init = boot.saved.clone();
+    let run_id = StoredValue::new(init.id.clone());
+    let (step, set_step) = signal(init.step);
+    let (mode, set_mode) = signal(init.mode);
+    let (provider_id, set_provider_id) = signal(
+        HOSTS
+            .iter()
+            .find(|h| h.id == init.provider)
+            .map(|h| h.id)
+            .unwrap_or("hetzner"),
+    );
     let (tier_filter, set_tier_filter) = signal(None::<Tier>);
-    let (domain, set_domain) = signal(String::new());
-    let (skip_domain, set_skip_domain) = signal(false);
-    let (email, set_email) = signal(String::new());
+    let (domain, set_domain) = signal(init.domain.clone());
+    let (skip_domain, set_skip_domain) = signal(init.skip_domain);
+    let (email, set_email) = signal(init.email.clone());
+    // Memory only: never saved, and dropped as soon as the server exists.
     let (token, set_token) = signal(String::new());
-    let (ssh_key, set_ssh_key) = signal(String::new());
-    let (status, set_status) = signal(Status::Idle);
+    let (ssh_key, set_ssh_key) = signal(init.ssh_key.clone());
+    let resume_job = match &init.phase {
+        SavedPhase::Running { job_id } => Some(job_id.clone()),
+        _ => None,
+    };
+    let (status, set_status) = signal(match init.phase.clone() {
+        SavedPhase::Draft => Status::Idle,
+        SavedPhase::Running { job_id } => Status::Running(JobStatus {
+            job_id,
+            status: "resuming".into(),
+            detail: Some("Picking up where you left off".into()),
+            ip: None,
+            url: None,
+            admin_user: None,
+            admin_password: None,
+        }),
+        SavedPhase::Up { job } => Status::Up(job),
+        SavedPhase::Recipe { recipe } => Status::Recipe(recipe),
+    });
     let (error, set_error) = signal(None::<String>);
+    let (login_saved, set_login_saved) = signal(init.login_saved);
+    // "Clear saved data" was pressed: stop writing to storage for this page.
+    let (cleared, set_cleared) = signal(false);
+    let notice = boot.unknown.then_some(
+        "That saved deploy is not in this browser (it was cleared, or the link is from another browser), so this is a fresh start.",
+    );
+    let restored = boot.restored && init.deployed();
 
     let selected = move || {
         HOSTS
@@ -103,6 +141,85 @@ pub fn DeployPage() -> impl IntoView {
         skip_domain: skip_domain.get(),
         ssh_key: ssh_key.get(),
     };
+
+    Effect::new(move |_| {
+        let phase = match status.get() {
+            Status::Idle | Status::Submitting | Status::Failed(_) => SavedPhase::Draft,
+            Status::Running(job) => SavedPhase::Running { job_id: job.job_id },
+            Status::Up(job) => SavedPhase::Up { job },
+            Status::Recipe(recipe) => SavedPhase::Recipe { recipe },
+        };
+        let state = SavedWizard {
+            version: SAVED_VERSION,
+            id: run_id.get_value(),
+            step: step.get(),
+            mode: mode.get(),
+            provider: provider_id.get().to_string(),
+            domain: domain.get(),
+            skip_domain: skip_domain.get(),
+            email: email.get(),
+            ssh_key: ssh_key.get(),
+            phase,
+            login_saved: login_saved.get(),
+        };
+        if !cleared.get() {
+            saved::save(&state);
+        }
+    });
+    let clear_saved = move || {
+        saved::remove(&run_id.get_value());
+        saved::set_url(None);
+        set_cleared.set(true);
+    };
+
+    // Polls the job until the server is up (status "installing") or the job failed. Also used
+    // after a refresh, with the job id from storage.
+    let poll = move |job_id: String| {
+        spawn_local(async move {
+            let url = format!("/api/deploy/{job_id}");
+            let mut misses = 0;
+            loop {
+                TimeoutFuture::new(2000).await;
+                let job = match Request::get(&url).send().await {
+                    Ok(r) if r.status() == 404 => {
+                        set_status.set(Status::Failed(
+                            "artcraftcloud.com no longer knows this deploy (it keeps jobs in memory for an hour). If the server was created, it is in your host's console; its admin login is in /root/artcraft-admin-password.txt on the server.".into(),
+                        ));
+                        return;
+                    }
+                    Ok(r) if r.ok() => r.json::<JobStatus>().await.ok(),
+                    _ => None,
+                };
+                let Some(job) = job else {
+                    misses += 1;
+                    if misses > 30 {
+                        set_status.set(Status::Failed(
+                            "Lost track of the deploy. Check your host's console.".into(),
+                        ));
+                        return;
+                    }
+                    continue;
+                };
+                match job.status.as_str() {
+                    "installing" | "done" => {
+                        // The verify panel in the "Up" view takes over from here.
+                        set_status.set(Status::Up(job));
+                        return;
+                    }
+                    "failed" => {
+                        set_status.set(Status::Failed(
+                            job.detail.unwrap_or_else(|| "Provisioning failed.".into()),
+                        ));
+                        return;
+                    }
+                    _ => set_status.set(Status::Running(job)),
+                }
+            }
+        });
+    };
+    if let Some(job_id) = resume_job {
+        poll(job_id);
+    }
 
     let submit = move |_| {
         set_error.set(None);
@@ -173,40 +290,16 @@ pub fn DeployPage() -> impl IntoView {
             // The token is not needed any more; drop it from the page too.
             set_token.set(String::new());
 
-            // Poll until the server is up (status "installing") or the job failed.
-            let url = format!("/api/deploy/{}", accepted.job_id);
-            let mut misses = 0;
-            loop {
-                TimeoutFuture::new(2000).await;
-                let job = match Request::get(&url).send().await {
-                    Ok(r) if r.ok() => r.json::<JobStatus>().await.ok(),
-                    _ => None,
-                };
-                let Some(job) = job else {
-                    misses += 1;
-                    if misses > 30 {
-                        set_status.set(Status::Failed(
-                            "Lost track of the deploy. Check your host's console.".into(),
-                        ));
-                        return;
-                    }
-                    continue;
-                };
-                match job.status.as_str() {
-                    "installing" | "done" => {
-                        // The verify panel in the "Up" view takes over from here.
-                        set_status.set(Status::Up(job));
-                        return;
-                    }
-                    "failed" => {
-                        set_status.set(Status::Failed(
-                            job.detail.unwrap_or_else(|| "Provisioning failed.".into()),
-                        ));
-                        return;
-                    }
-                    _ => set_status.set(Status::Running(job)),
-                }
-            }
+            set_status.set(Status::Running(JobStatus {
+                job_id: accepted.job_id.clone(),
+                status: "queued".into(),
+                detail: None,
+                ip: None,
+                url: None,
+                admin_user: None,
+                admin_password: None,
+            }));
+            poll(accepted.job_id);
         });
     };
 
@@ -222,6 +315,16 @@ pub fn DeployPage() -> impl IntoView {
                     recipe for it. No account, no fee — you pay the host directly."
                 </p>
             </div>
+
+            {notice.map(|n| view! {
+                <div class="note-box info wizard-notice"><span class="ico">"ⓘ"</span><span class="small">{n}</span></div>
+            })}
+            {restored.then(|| view! {
+                <div class="note-box info wizard-notice">
+                    <span class="ico">"↻"</span>
+                    <span class="small">"Restored from this browser: your deploy is below, and the checks picked up where they were."</span>
+                </div>
+            })}
 
             <div class="wizard">
                 <aside class="stepper">
@@ -254,7 +357,7 @@ pub fn DeployPage() -> impl IntoView {
                         "Deploy & verify"
                     </button>
                     <div class="stepper-foot tiny muted">
-                        "API tokens stay in memory for the few minutes the server takes to boot, then they are dropped. Nothing is stored."
+                        "API tokens stay in memory for the few minutes the server takes to boot, then they are dropped. They are never stored, not on our server and not in this browser."
                     </div>
                 </aside>
 
@@ -461,7 +564,7 @@ pub fn DeployPage() -> impl IntoView {
                                             <label class="field-label">
                                                 {format!("{} API token", host.name)}
                                                 <span class="hint">
-                                                    "Project › Security › API tokens › Generate, with Read & Write. Used once to create the server, never stored. Delete it afterwards if you like."
+                                                    "Project › Security › API tokens › Generate, with Read & Write. Used once to create the server and never stored, not even in this browser: after a refresh, paste it again. Delete it afterwards if you like."
                                                 </span>
                                                 <input
                                                     class="field"
@@ -626,6 +729,8 @@ pub fn DeployPage() -> impl IntoView {
                                                 password=password
                                                 ssh_key=!ssh_key.get_untracked().trim().is_empty()
                                                 provider=selected().name.to_string()
+                                                mail=mail()
+                                                on_saved=Callback::new(move |_| set_login_saved.set(true))
                                             />
                                             {custom.then(|| view! {
                                                 <div>
@@ -641,6 +746,16 @@ pub fn DeployPage() -> impl IntoView {
                                                 ip=ip.clone()
                                                 on_online=Callback::new(move |_| set_online.set(true))
                                             />
+                                            {move || (online.get() && login_saved.get() && !cleared.get()).then(|| view! {
+                                                <div class="note-box info">
+                                                    <span class="ico">"✓"</span>
+                                                    <div class="spread small">
+                                                        <span>"Your cloud is up and you saved the login. Remove the copy this browser keeps?"</span>
+                                                        <button class="button small primary" on:click=move |_| clear_saved()>"Clear saved data"</button>
+                                                    </div>
+                                                </div>
+                                            })}
+                                            <SavedNote cleared=cleared on_clear=Callback::new(move |_| clear_saved()) login=true />
                                             <TipCard />
                                         </div>
                                     }.into_any()
@@ -682,6 +797,7 @@ pub fn DeployPage() -> impl IntoView {
                                                 skip_domain=skip_domain.get_untracked()
                                                 mail=mail()
                                             />
+                                            <SavedNote cleared=cleared on_clear=Callback::new(move |_| clear_saved()) login=false />
                                             <TipCard />
                                         </div>
                                     }.into_any()
@@ -697,9 +813,18 @@ pub fn DeployPage() -> impl IntoView {
                             }}
 
                             {move || error.get().map(|e| view! { <div class="error-text mt-16">{e}</div> })}
+                            {move || matches!(status.get(), Status::Idle | Status::Submitting | Status::Failed(_)).then(|| view! {
+                                <div class="tiny muted mt-16">"Your choices are kept in this browser while you work, so a refresh loses nothing. The API token never is."</div>
+                            })}
 
                             <div class="panel-foot">
-                                <button class="button" on:click=move |_| { set_status.set(Status::Idle); set_step.set(3) }>"← Back"</button>
+                                <button class="button" on:click=move |_| {
+                                    // A created server stays put; only a draft or failure resets.
+                                    if !matches!(status.get_untracked(), Status::Running(_) | Status::Up(_)) {
+                                        set_status.set(Status::Idle);
+                                    }
+                                    set_step.set(3)
+                                }>"← Back"</button>
                                 <button
                                     class="button primary"
                                     disabled=move || matches!(status.get(), Status::Submitting | Status::Running(_) | Status::Up(_))
@@ -717,6 +842,31 @@ pub fn DeployPage() -> impl IntoView {
                     }}
                 </div>
             </div>
+        </div>
+    }
+}
+
+/// What this browser keeps, and the button that forgets it.
+#[component]
+fn SavedNote(cleared: ReadSignal<bool>, on_clear: Callback<()>, login: bool) -> impl IntoView {
+    view! {
+        <div class="saved-note tiny muted">
+            {move || if cleared.get() {
+                view! { <span>"Removed from this browser. A refresh now starts a new deploy. " <a href="/deploy">"Start a new deploy"</a></span> }.into_any()
+            } else {
+                let what = if login {
+                    "your choices, the server's IP and the admin login"
+                } else {
+                    "your choices and this recipe"
+                };
+                view! {
+                    <span>
+                        {format!("Saved only in this browser, so a refresh or the link in the address bar brings you back here: {what}. Never the API token, and nothing on our server. ")}
+                        <a href="/deploy">"Start a new deploy"</a>
+                    </span>
+                    <button class="button small" on:click=move |_| on_clear.run(())>"Clear saved data"</button>
+                }.into_any()
+            }}
         </div>
     }
 }

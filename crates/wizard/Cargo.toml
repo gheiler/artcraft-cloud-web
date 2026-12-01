@@ -18,7 +18,7 @@ console_error_panic_hook = "0.1"
 
 [dependencies.web-sys]
 version = "0.3"
-features = ["Window", "Navigator", "Clipboard", "RequestMode"]
+features = ["Window", "Navigator", "Clipboard", "RequestMode", "Storage", "History", "Location"]
 
 [dependencies.wasm-bindgen-futures]
 version = "0.4"

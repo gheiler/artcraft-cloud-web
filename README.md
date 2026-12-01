@@ -56,12 +56,20 @@ server, 16 at once. Nothing is stored.
 The recipe is the one in artcraft-cloud (`deploy/cloud-init/artcraft-cloud.yaml`), so people who
 install by hand run the same thing. After it changes there, run `scripts/sync-cloud-init.sh`
 (`--check` only compares; `--ref <branch>` or a local checkout path picks the source). CI runs the
-check against artcraft-cloud `main`: drift fails the build, and while the recipe is not on `main`
-yet (artcraft-cloud PR #7) it only warns.
+check against the ref in `scripts/cloud-init.ref` (normally `main`; right now
+`feat/mail-out-of-the-box`, artcraft-cloud PR #8, so this branch ships the mail setup; set it back
+to `main` when #8 is merged): drift fails the build, and a ref without the recipe only warns.
 
 **Tokens:** the API token lives only inside the task that creates the server and is dropped when
 it ends; it is never written to disk or logged (`DeployRequest`'s `Debug` redacts it). Jobs, and
 the generated admin password, stay in memory for an hour and are gone on restart.
+
+**In the browser:** the wizard keeps its progress in localStorage (`types::saved`), keyed by a
+random id, so a refresh loses nothing; after "Deploy my cloud" the address becomes
+`/deploy?d=<id>` and reloading it resumes the job polling and the checks. Saved: the choices, the
+SSH public key and, once deployed, the server's IP and admin login. Never the API token. The page
+says so and has "Clear saved data" (offered again once the cloud is online and the login was
+copied or downloaded). An unknown id starts fresh.
 
 **Logins:** the wizard's password is for the artcraftCloud web admin (`admin`), not for SSH. For
 root, the one-click form takes an optional SSH public key (`ssh_key`). It is added to the Hetzner

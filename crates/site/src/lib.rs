@@ -76,6 +76,9 @@ pub fn SiteHeader(#[prop(into)] active: String) -> impl IntoView {
     }
 }
 
+/// Bug reports and ideas: the issue templates in gheiler/artcraft-cloud.
+pub const FEEDBACK_URL: &str = "https://github.com/gheiler/artcraft-cloud/issues/new/choose";
+
 #[component]
 pub fn SiteFooter(year: i32) -> impl IntoView {
     view! {
@@ -108,6 +111,7 @@ pub fn SiteFooter(year: i32) -> impl IntoView {
                             <h4>"Support"</h4>
                             <a href=TIP_URL target="_blank" rel="noopener">"Buy me a coffee"</a>
                             <a href=SOURCE_URL target="_blank" rel="noopener">"Source code"</a>
+                            <a href=FEEDBACK_URL target="_blank" rel="noopener">"Report a bug / suggest an improvement"</a>
                         </div>
                     </div>
                 </div>
