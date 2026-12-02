@@ -81,6 +81,16 @@ jobs:
           docker compose up -d --remove-orphans
           docker image prune -f
           domain=$(sed -n 's/^DOMAIN=//p' .env)
-          curl -fsS "https://${domain}/healthz"
-          echo "deployed: https://${domain}"
+          # First start: Caddy still has no certificate for the domain, so TLS
+          # answers "internal error" until the ACME order completes. Wait for it.
+          for i in $(seq 1 60); do
+            if curl -fsS "https://${domain}/healthz"; then
+              echo "deployed: https://${domain}"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "https://${domain}/healthz did not answer within 120s; last caddy logs:" >&2
+          docker compose logs --tail=30 caddy >&2
+          exit 1
           SCRIPT
