@@ -65,7 +65,7 @@ pub fn HomePage() -> impl IntoView {
             <div class="container">
                 <div class="section-head">
                     <span class="kicker">"How it works"</span>
-                    <h2>"Three steps, one small server"</h2>
+                    <h2>"Three steps, your server"</h2>
                     <p>
                         "No Kubernetes, no monthly SaaS bill, no data leaving the EU. Pick a host,
                         boot the stack, point your domain."
@@ -286,7 +286,7 @@ fn AppsShowcase() -> impl IntoView {
             <div class="container">
                 <div class="section-head">
                     <span class="kicker">"The Craft suite"</span>
-                    <h2>"Ten apps. Your real files."</h2>
+                    <h2>"Craft apps, for your files."</h2>
                     <p>
                         "Native-speed Rust and WebAssembly apps that open standard formats — no
                         import step, no proprietary cloud."
@@ -342,7 +342,7 @@ fn HostsPreview() -> impl IntoView {
                                 <th>"Location"</th>
                                 <th>"From"</th>
                                 <th>"Setup"</th>
-                                <th class="hide-mobile">"Port 25"</th>
+                                <th>"Port 25"</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -364,7 +364,7 @@ fn HostsPreview() -> impl IntoView {
                                                     {h.setup_label()}
                                                 </span>
                                             </td>
-                                            <td class="hide-mobile">
+                                            <td>
                                                 <span class=mail_class>{h.port25.label()}</span>
                                             </td>
                                         </tr>
