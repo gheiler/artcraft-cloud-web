@@ -427,7 +427,7 @@ table.data .price { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .grow { flex: 1; min-width: 0; }
 .center { text-align: center; }
 .mt-8 { margin-top: var(--space-8); } .mt-16 { margin-top: var(--space-16); } .mt-20 { margin-top: var(--space-20); } .mt-28 { margin-top: var(--space-28); } .mt-40 { margin-top: var(--space-40); }
-.hide-mobile { display: initial; }
+.hide-mobile { display: revert; }
 
 /* ---------- Responsive ---------- */
 @media (max-width: 960px) {
