@@ -1,0 +1,86 @@
+# Deploys every green main to the VPS.
+#
+# 1. GitHub Actions builds the image (same Dockerfile as CI) and pushes it to ghcr.io.
+# 2. It SSHes into the server, which pulls the image and restarts the compose stack
+#    (deploy/compose.yaml), then checks /healthz through Caddy.
+#
+# Fill in once (Settings -> Secrets and variables -> Actions -> New repository secret):
+#   SSH_HOST  the VPS's IP
+#   SSH_USER  root (or any user in the docker group)
+#   SSH_KEY   a private OpenSSH key whose public half is in that user's authorized_keys
+# The domain is read from the server's deploy/.env; nothing else to configure.
+#
+# First run: the ghcr.io package is created private. Flip it to public once (it is a
+# stateless distroless image with no secrets baked in), or the server's `docker compose
+# pull` fails with "denied".
+
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head.sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:main
+            ${{ env.IMAGE }}:${{ github.event.workflow_run.head.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: deploy over ssh
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+        run: |
+          install -m 600 /dev/null cd_key
+          printenv SSH_KEY > cd_key
+          ssh -i cd_key -o StrictHostKeyChecking=accept-new \
+            "${SSH_USER}@${SSH_HOST}" 'bash -s' <<'SCRIPT'
+          set -euo pipefail
+          if [ ! -d /opt/artcraft-cloud-web/deploy ]; then
+            git clone https://github.com/gheiler/artcraft-cloud-web /opt/artcraft-cloud-web
+          fi
+          cd /opt/artcraft-cloud-web/deploy
+          [ -f .env ] || cp .env.example .env   # edit DOMAIN here once, on the server
+          docker compose pull web
+          docker compose up -d --remove-orphans
+          docker image prune -f
+          domain=$(sed -n 's/^DOMAIN=//p' .env)
+          curl -fsS "https://${domain}/healthz"
+          echo "deployed: https://${domain}"
+          SCRIPT

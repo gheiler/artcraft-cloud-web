@@ -1,0 +1,6 @@
+# Caddy terminates TLS (Let's Encrypt, automatic) and proxies to the app.
+# The site name comes from the DOMAIN variable in compose.yaml / .env.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy web:8080
+}
