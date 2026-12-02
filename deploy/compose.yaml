@@ -1,0 +1,40 @@
+# artcraftcloud.com on a VPS: the web app behind Caddy for HTTPS.
+#
+#   cp .env.example .env   # set DOMAIN
+#   docker compose up -d --build
+#
+# Nothing is stored: the web image has no volumes and the app keeps no state,
+# so restarts and rebuilds lose nothing. Only Caddy persists (TLS certificates).
+
+services:
+  web:
+    # CD (.github/workflows/cd.yml) pushes this tag on every green main; `docker compose
+    # pull web && docker compose up -d` deploys it. `--build` still builds locally instead.
+    image: ghcr.io/gheiler/artcraft-cloud-web:main
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      # Behind Caddy: rate-limit by the last X-Forwarded-For entry.
+      ACW_TRUST_PROXY: "1"
+      RUST_LOG: info
+    # No ports, no volumes: reachable only through caddy on the compose network.
+
+  caddy:
+    image: docker.io/library/caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env (see .env.example)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:
