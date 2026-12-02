@@ -23,8 +23,9 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
+  contents: write # recipe-ref pushes a branch (main itself is protected; it never pushes main)
   packages: write
+  pull-requests: write # recipe-ref opens the ref-bump pull request
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
@@ -94,3 +95,58 @@ jobs:
           docker compose logs --tail=30 caddy >&2
           exit 1
           SCRIPT
+
+  # Release follow-up (artcraft-cloud docs/releasing.md, step 4), automatic: when a newer release
+  # tag of gheiler/artcraft-cloud exists, open a PR pointing scripts/cloud-init.ref at it, so the
+  # wizard hands out exactly that release. Guards against the 0.2.0 outage: the PR opens only
+  # after the release's image is really on ghcr, and only when the ref is currently a v* tag
+  # (main or a branch means someone chose it on purpose, e.g. an in-flight recipe PR).
+  # Pushing with GITHUB_TOKEN triggers no workflows, so the loop closes when you merge the PR:
+  # that push to main runs CI, then deploy, hands out the new recipe.
+  recipe-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: bump scripts/cloud-init.ref to the newest release (as a PR)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref=$(tr -d ' \n' < scripts/cloud-init.ref)
+          case "$ref" in
+            v[0-9]*) ;;
+            *) echo "ref is '$ref' (main or a branch): left alone"; exit 0 ;;
+          esac
+
+          latest=$(curl -fsSL "https://api.github.com/repos/gheiler/artcraft-cloud/tags?per_page=100" \
+            | jq -r '[.[].name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))] | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last')
+          echo "ref=$ref latest release=$latest"
+          [ "$ref" != "$latest" ] || { echo "already at the newest release"; exit 0; }
+
+          version=${latest#v}
+          token=$(curl -fsSL "https://ghcr.io/token?scope=repository:gheiler/artcraft-cloud:pull" | jq -r .token)
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $token" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://ghcr.io/v2/gheiler/artcraft-cloud/manifests/$version")
+          if [ "$code" != 200 ]; then
+            echo "ghcr.io/gheiler/artcraft-cloud:$version is not published yet (HTTP $code); not handing out a recipe whose image is missing."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="recipe/$latest"
+          git checkout -B "$branch"
+          echo "$latest" > scripts/cloud-init.ref
+          scripts/sync-cloud-init.sh
+          git add scripts/cloud-init.ref crates/server/templates/artcraft-cloud.yaml
+          git diff --cached --quiet && { echo "recipe already matches $latest"; exit 0; }
+          git commit -m "deploy: hand out the $latest recipe"
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title "deploy: hand out the $latest recipe" \
+            --body "Automatic release follow-up: gheiler/artcraft-cloud has release \`$latest\` and its image is on ghcr. Merging points the wizard at exactly that recipe (docs/releasing.md step 4). Merge to run CI and deploy."
