@@ -2,6 +2,7 @@
 //! longer than it should.
 
 use leptos::prelude::*;
+use types::saved::login_file;
 
 fn copy_to_clipboard(text: String) {
     if let Some(w) = web_sys::window() {
@@ -21,20 +22,65 @@ pub fn Credentials(
     ssh_key: bool,
     /// "Hetzner"
     provider: String,
+    /// Drive + Mail: explain the mail logins too.
+    #[prop(optional)]
+    mail: bool,
+    /// The user's own domain (mail needs one); `None` in sslip.io mode.
+    #[prop(optional_no_strip)]
+    domain: Option<String>,
+    /// Called when the password was copied or the login downloaded.
+    #[prop(optional, into)]
+    on_saved: Option<Callback<()>>,
 ) -> impl IntoView {
     let pw_copy = password.clone();
     let ssh = format!("ssh root@{ip}");
+    let file = format!(
+        "data:text/plain;charset=utf-8,{}",
+        String::from(js_sys::encode_uri_component(&login_file(
+            &url, &user, &password
+        )))
+    );
+    let saved = move || {
+        if let Some(cb) = on_saved {
+            cb.run(())
+        }
+    };
     view! {
         <div class="secret-box">
             <div class="spread">
-                <b class="small">"artcraftCloud admin login (the website), shown only here"</b>
-                <button class="button small" on:click=move |_| copy_to_clipboard(pw_copy.clone())>"Copy password"</button>
+                <b class="small">"artcraftCloud admin login (the website)"</b>
+                <span class="row-gap">
+                    <button class="button small" on:click=move |_| { copy_to_clipboard(pw_copy.clone()); saved() }>"Copy password"</button>
+                    <a class="button small" href=file download="artcraft-cloud-login.txt" on:click=move |_| saved()>"Download login"</a>
+                </span>
             </div>
             <div class="mono">"user: " {user} <br /> "password: " {password}</div>
             <div class="tiny muted">
-                {format!("Sign in with this at {url}. It is not the server's SSH or root password. Save it in your password manager now; it is also on the server in /root/artcraft-admin-password.txt. We keep nothing.")}
+                {format!("Sign in with this at {url}. It is not the server's SSH or root password. Save it in your password manager now; it is also on the server in /root/artcraft-admin-password.txt. Our server keeps nothing.")}
             </div>
         </div>
+        {match (mail, domain) {
+            (false, _) => None,
+            (true, Some(domain)) => Some(view! {
+                <div class="note-box info">
+                    <span class="ico">"✉"</span>
+                    <div class="login-help">
+                        <b>"Mail: nothing to set up"</b>
+                        <span>{format!("The recipe starts Stalwart (the mail server), connects artcraftCloud to it and gives everyone a mailbox: yours is admin@{domain}, with the password above, and MailCraft opens it without asking. Each person's mailbox password is their artcraftCloud password. Publish the DNS records below so mail from outside arrives.")}</span>
+                        <span class="tiny muted">{format!("Stalwart has its own administrator, mailadmin@{domain}, separate from the login above; you rarely need it. It is saved on the server in /root/artcraft-mail-admin.txt.")}</span>
+                    </div>
+                </div>
+            }.into_any()),
+            (true, None) => Some(view! {
+                <div class="note-box warn">
+                    <span class="ico">"!"</span>
+                    <div class="login-help">
+                        <b>"Mail waits for your own domain"</b>
+                        <span>{format!("Mail needs a domain of your own, so the recipe left it off for now. Once you have one, point it at {ip}, set ARTCRAFT_DOMAIN in /opt/artcraft/.env and run bash /opt/artcraft/install.sh: mail is then set up and connected by itself.")}</span>
+                    </div>
+                </div>
+            }.into_any()),
+        }}
         <div class="note-box info">
             <span class="ico">"ⓘ"</span>
             <div class="login-help">
