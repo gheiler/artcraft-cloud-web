@@ -319,6 +319,45 @@ async fn dns_records_api_uses_the_zone() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn dns_records_api_accepts_apex_drive_only_and_a_typed_url() {
+    let app = app(config());
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/dns-records",
+        Some(serde_json::json!({ "domain": "artcraftcloud.com", "mail": false, "ip": "" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan: types::DnsPlan = serde_json::from_str(&body).unwrap();
+    assert_eq!(plan.host, "artcraftcloud.com");
+    assert_eq!(plan.zone, "artcraftcloud.com");
+    assert_eq!(plan.records.len(), 1);
+    assert_eq!(
+        (
+            plan.records[0].kind.as_str(),
+            plan.records[0].name.as_str(),
+            plan.records[0].full_name.as_str(),
+            plan.records[0].value.as_str()
+        ),
+        ("A", "@", "artcraftcloud.com.", "<server IPv4>")
+    );
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/dns-records",
+        Some(serde_json::json!({ "domain": "https://artcraftcloud.com/", "mail": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plan: types::DnsPlan = serde_json::from_str(&body).unwrap();
+    assert_eq!(plan.host, "artcraftcloud.com");
+    assert_eq!(plan.records[0].name, "@");
+    assert_eq!(plan.records[0].value, "<server IPv4>");
+}
+
 /// A fake Hetzner for a whole one-click run: SSH keys, server create and status.
 async fn fake_hetzner() -> (
     String,

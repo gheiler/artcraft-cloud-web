@@ -7,8 +7,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use types::saved::{SavedPhase, SavedWizard, SAVED_VERSION};
 use types::{
-    normalize_host, CloudInitRecipe, DeployAccepted, DeployMode, DeployRequest, DnsPlan,
-    DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
+    dns_plan, normalize_host, valid_domain, CloudInitRecipe, DeployAccepted, DeployMode,
+    DeployRequest, DnsPlan, DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
 };
 
 use crate::help::Credentials;
@@ -134,7 +134,7 @@ pub fn DeployPage() -> impl IntoView {
     let request = move || DeployRequest {
         provider: selected().id.to_string(),
         mode: mode.get(),
-        domain: domain.get(),
+        domain: normalize_host(&domain.get()),
         email: email.get(),
         api_token: token.get(),
         region: None,
@@ -528,6 +528,12 @@ pub fn DeployPage() -> impl IntoView {
                                         prop:disabled=move || skip_domain.get()
                                         prop:value=move || domain.get()
                                         on:input=move |ev| set_domain.set(event_target_value(&ev))
+                                        on:blur=move |ev| {
+                                            let n = normalize_host(&event_target_value(&ev));
+                                            if valid_domain(&n) {
+                                                set_domain.set(n);
+                                            }
+                                        }
                                     />
                                 </label>
 
@@ -655,10 +661,10 @@ pub fn DeployPage() -> impl IntoView {
                                 <div class="review-row">
                                     <span class="k">"Address"</span>
                                     <span class="v">
-                                        {move || if skip_domain.get() || domain.get().trim().is_empty() {
+                                        {move || if skip_domain.get() || normalize_host(&domain.get()).is_empty() {
                                             "https://<server-ip>.sslip.io".to_string()
                                         } else {
-                                            format!("https://{}", domain.get().trim())
+                                            format!("https://{}", normalize_host(&domain.get()))
                                         }}
                                     </span>
                                 </div>
@@ -879,34 +885,82 @@ fn SavedNote(cleared: ReadSignal<bool>, on_clear: Callback<()>, login: bool) -> 
 }
 
 /// The records come from `/api/dns-records`: the server knows the Public Suffix List, so
-/// `cloud.example.co.uk` gets names relative to `example.co.uk`.
+/// `cloud.example.co.uk` gets names relative to `example.co.uk`. A client-side plan is shown
+/// immediately (and kept if the request fails), so the table is never left blank.
 #[component]
 fn DnsTable(domain: String, mail: bool, ip: String) -> impl IntoView {
     let host = normalize_host(&domain);
+    let fallback = if valid_domain(&host) {
+        Some(dns_plan(&host, mail, &ip))
+    } else {
+        None
+    };
+    let invalid = !host.is_empty() && fallback.is_none();
+    let host_for_req = host.clone();
+    let ip_for_req = ip.clone();
     let plan = LocalResource::new(move || {
         let req = DnsPlanRequest {
-            domain: host.clone(),
+            domain: host_for_req.clone(),
             mail,
-            ip: ip.clone(),
+            ip: ip_for_req.clone(),
         };
         async move {
-            let resp = Request::post("/api/dns-records")
+            if !valid_domain(&req.domain) {
+                return Err(String::new());
+            }
+            let builder = Request::post("/api/dns-records")
                 .json(&req)
-                .ok()?
+                .map_err(|_| "Couldn't build the request for DNS records.".to_string())?;
+            let resp = builder
                 .send()
                 .await
-                .ok()?;
+                .map_err(|_| {
+                    "Couldn't reach the server for DNS record names. The table below uses a simple guess; check the names if your domain uses a multi-part suffix such as .co.uk."
+                        .to_string()
+                })?;
             if !resp.ok() {
-                return None;
+                return Err(api_error(resp).await);
             }
-            resp.json::<DnsPlan>().await.ok()
+            resp.json::<DnsPlan>()
+                .await
+                .map_err(|_| "The server's DNS record reply couldn't be read.".to_string())
         }
     });
     view! {
-        <Suspense fallback=|| view! { <div class="tiny muted mt-8">"Working out the record names…"</div> }>
-            {move || plan.get().map(|p| match p.take() {
-                None => view! { <div class="tiny muted mt-8">"Enter a valid domain to see the DNS records."</div> }.into_any(),
+        {invalid.then(|| {
+            let shown = if host.is_empty() { domain.clone() } else { host.clone() };
+            view! {
+                <div class="error-text mt-8">
+                    {format!("“{shown}” does not look like a domain name, e.g. cloud.example.eu.")}
+                </div>
+            }
+        })}
+        {move || {
+            let remote = plan.get().map(|p| p.take());
+            let (rows, err) = match remote {
+                Some(Ok(remote_plan)) => (Some(remote_plan), None),
+                Some(Err(e)) => {
+                    let msg = if e.is_empty() {
+                        None
+                    } else {
+                        Some(e)
+                    };
+                    (fallback.clone(), msg)
+                }
+                None => (fallback.clone(), None),
+            };
+            match rows {
+                None => {
+                    if invalid {
+                        view! { <div></div> }.into_any()
+                    } else if host.is_empty() {
+                        view! { <div class="tiny muted mt-8">"Enter a valid domain to see the DNS records."</div> }.into_any()
+                    } else {
+                        view! { <div class="tiny muted mt-8">"Working out the record names…"</div> }.into_any()
+                    }
+                }
                 Some(plan) => view! {
+                    {err.map(|e| view! { <div class="error-text mt-8">{e}</div> })}
                     <div class="note-box info mt-8 tiny"><span class="ico">"ⓘ"</span><span>{plan.note}</span></div>
                     <div class="table-wrap mt-8">
                         <table class="dns-table">
@@ -931,8 +985,8 @@ fn DnsTable(domain: String, mail: bool, ip: String) -> impl IntoView {
                         </table>
                     </div>
                 }.into_any(),
-            })}
-        </Suspense>
+            }
+        }}
     }
 }
 

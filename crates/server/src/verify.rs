@@ -18,8 +18,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use types::{
-    mail_host, sslip_domain, valid_domain, zone_of, Check, CheckState, DnsName, VerifyReport,
-    VerifyRequest,
+    mail_host, normalize_host, sslip_domain, valid_domain, zone_of, Check, CheckState, DnsName,
+    VerifyReport, VerifyRequest,
 };
 
 /// The answer to one DNS question.
@@ -102,7 +102,7 @@ impl Target {
                 Some(ip)
             }
         };
-        let domain = req.domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let domain = normalize_host(&req.domain);
         let (host, custom) = if req.skip_domain || domain.is_empty() {
             (sslip_domain(&ipv4.to_string()), false)
         } else if valid_domain(&domain) {

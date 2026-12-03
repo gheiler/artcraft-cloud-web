@@ -118,15 +118,20 @@ fn rejects_private_and_special_addresses() {
 
 #[test]
 fn rejects_bad_domains_and_selectors() {
-    for bad in [
-        "localhost",
-        "exa mple.eu",
-        "-x.eu",
-        "a..eu",
-        "1.2.3.4",
-        "x.eu/../",
-    ] {
+    for bad in ["localhost", "exa mple.eu", "-x.eu", "a..eu", "1.2.3.4"] {
         assert!(Target::parse(&req(bad, false), true).is_err(), "{bad}");
+    }
+    // A typed URL (scheme, path, port) is reduced to the host, not rejected.
+    for raw in [
+        "https://example.eu/",
+        "https://example.eu/../",
+        "example.eu:443",
+    ] {
+        assert_eq!(
+            Target::parse(&req(raw, false), true).unwrap().host,
+            "example.eu",
+            "{raw}"
+        );
     }
     let mut r = req("example.eu", true);
     r.dkim_selector = "a b".into();
