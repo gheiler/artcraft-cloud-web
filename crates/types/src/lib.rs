@@ -321,11 +321,7 @@ impl std::fmt::Debug for DeployRequest {
 impl DeployRequest {
     /// The domain to configure, or `None` for the `<ip>.sslip.io` fallback.
     pub fn effective_domain(&self) -> Option<String> {
-        let d = self
-            .domain
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let d = normalize_host(&self.domain);
         if self.skip_domain || d.is_empty() {
             None
         } else {
@@ -598,9 +594,29 @@ pub fn zone_of(host: &str) -> String {
     }
 }
 
-/// Lower-case, trimmed, without the trailing dot.
+/// Lower-case, trimmed, without the trailing dot. Also accepts a typed URL
+/// (`https://cloud.example.eu/path`, a port, or `//host`) and keeps only the host name.
 pub fn normalize_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let mut s = host.trim();
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("//"))
+    {
+        // The scheme prefix is ASCII, so the byte length matches the original.
+        s = &s[s.len() - rest.len()..];
+    }
+    s = s.split(['/', '?', '#']).next().unwrap_or(s);
+    if let Some((_, hostpart)) = s.rsplit_once('@') {
+        s = hostpart;
+    }
+    if let Some((h, port)) = s.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) {
+            s = h;
+        }
+    }
+    s.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// A record name as DNS panels want it: relative to the zone (`cloud`, `_dmarc.cloud`, `@`) or
@@ -823,6 +839,24 @@ mod tests {
         assert_eq!(rows[0].value, "203.0.113.10");
     }
 
+    #[test]
+    fn apex_drive_only_with_unknown_ip_uses_a_placeholder() {
+        let plan = dns_plan("artcraftcloud.com", false, "");
+        assert_eq!(plan.host, "artcraftcloud.com");
+        assert_eq!(plan.zone, "artcraftcloud.com");
+        assert_eq!(plan.records.len(), 1);
+        assert_eq!(
+            (
+                plan.records[0].kind.as_str(),
+                plan.records[0].name.as_str(),
+                plan.records[0].full_name.as_str(),
+                plan.records[0].value.as_str()
+            ),
+            ("A", "@", "artcraftcloud.com.", "<server IPv4>")
+        );
+        assert!(plan.note.contains("“@”"));
+    }
+
     fn names(rows: &[DnsRecord]) -> Vec<(&str, &str, &str)> {
         rows.iter()
             .map(|r| (r.kind.as_str(), r.name.as_str(), r.full_name.as_str()))
@@ -933,6 +967,30 @@ mod tests {
     }
 
     #[test]
+    fn normalize_host_strips_a_typed_url() {
+        assert_eq!(
+            normalize_host("https://artcraftcloud.com"),
+            "artcraftcloud.com"
+        );
+        assert_eq!(
+            normalize_host("HTTPS://ArtcraftCloud.com./path?x=1#y"),
+            "artcraftcloud.com"
+        );
+        assert_eq!(
+            normalize_host("http://cloud.example.eu:443"),
+            "cloud.example.eu"
+        );
+        assert_eq!(normalize_host("//cloud.example.eu/"), "cloud.example.eu");
+        assert_eq!(normalize_host("  cloud.example.eu.  "), "cloud.example.eu");
+        // IPv6-looking input is left alone (a numeric suffix is a port only when there is one colon).
+        assert_eq!(normalize_host("2001:db8::1"), "2001:db8::1");
+        let plan = dns_plan("https://artcraftcloud.com", false, "");
+        assert_eq!(plan.host, "artcraftcloud.com");
+        assert_eq!(plan.records[0].name, "@");
+        assert_eq!(plan.records[0].value, "<server IPv4>");
+    }
+
+    #[test]
     fn request_validation_and_debug_hides_token() {
         let mut r = DeployRequest {
             provider: "hetzner".into(),
@@ -947,6 +1005,9 @@ mod tests {
         assert!(r.validate().is_ok());
         assert_eq!(r.effective_domain().as_deref(), Some("cloud.example.eu"));
         assert!(!format!("{r:?}").contains("super-secret"));
+        r.domain = "https://artcraftcloud.com/".into();
+        assert!(r.validate().is_ok());
+        assert_eq!(r.effective_domain().as_deref(), Some("artcraftcloud.com"));
         r.domain.clear();
         assert!(r.validate().is_err());
         r.skip_domain = true;
