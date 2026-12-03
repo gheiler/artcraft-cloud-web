@@ -65,10 +65,21 @@ fails the build, and a ref without the recipe only warns.
 it ends; it is never written to disk or logged (`DeployRequest`'s `Debug` redacts it). Jobs, and
 the generated admin password, stay in memory for an hour and are gone on restart.
 
+**Storage keys:** the optional "Store files in an S3 bucket" step (step 4) sends an endpoint, region,
+bucket, access key and secret with the request. The two keys are handled like the token: memory
+only in the page, dropped after a one-click deploy, never saved or logged (`S3Settings`' `Debug`
+redacts them), and written only into the recipe's `.env` lines (every value is validated first, so
+nothing but plain values reaches the YAML). The page shows the secret masked; "Copy recipe" copies the
+real one; the recipe kept in localStorage has both key lines emptied (`types::saved`). The step needs
+a recipe that has the `ARTCRAFT_S3_*` lines and an image that supports them: until the recipe at
+`scripts/cloud-init.ref` has them, the server answers "not in this recipe version yet" rather than
+hand out a recipe that would keep files on the disk. Note that for one-click Hetzner the recipe, keys
+included, becomes the server's cloud-init user data, which stays in the project and on the server.
+
 **In the browser:** the wizard keeps its progress in localStorage (`types::saved`), keyed by a
 random id, so a refresh loses nothing; after "Deploy my cloud" the address becomes
-`/deploy?d=<id>` and reloading it resumes the job polling and the checks. Saved: the choices, the
-SSH public key and, once deployed, the server's IP and admin login. Never the API token. The page
+`/deploy?d=<id>` and reloading it resumes the job polling and the checks. Saved: the choices (and where the S3 bucket is), the
+SSH public key and, once deployed, the server's IP and admin login. Never the API token or the S3 keys. The page
 says so and has "Clear saved data" (offered again once the cloud is online and the login was
 copied or downloaded). An unknown id starts fresh.
 

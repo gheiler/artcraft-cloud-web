@@ -5,10 +5,13 @@ use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use types::saved::{SavedPhase, SavedWizard, SAVED_VERSION};
+use types::saved::{
+    mask_recipe_secret, recipe_lacks_s3_keys, redact_recipe_keys, SavedPhase, SavedWizard, LAYOUT,
+    SAVED_VERSION,
+};
 use types::{
     dns_plan, normalize_host, valid_domain, CloudInitRecipe, DeployAccepted, DeployMode,
-    DeployRequest, DnsPlan, DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
+    DeployRequest, DnsPlan, DnsPlanRequest, JobStatus, Port25, S3Settings, Tier, HOSTS,
 };
 
 use crate::help::Credentials;
@@ -94,6 +97,14 @@ pub fn DeployPage() -> impl IntoView {
     // Memory only: never saved, and dropped as soon as the server exists.
     let (token, set_token) = signal(String::new());
     let (ssh_key, set_ssh_key) = signal(init.ssh_key.clone());
+    // The optional S3 storage step. Where the bucket is is saved with the rest; the two keys are
+    // memory only, like the token.
+    let (s3_on, set_s3_on) = signal(init.s3_on);
+    let (s3_endpoint, set_s3_endpoint) = signal(init.s3_endpoint.clone());
+    let (s3_region, set_s3_region) = signal(init.s3_region.clone());
+    let (s3_bucket, set_s3_bucket) = signal(init.s3_bucket.clone());
+    let (s3_access, set_s3_access) = signal(String::new());
+    let (s3_secret, set_s3_secret) = signal(String::new());
     let resume_job = match &init.phase {
         SavedPhase::Running { job_id } => Some(job_id.clone()),
         _ => None,
@@ -140,6 +151,13 @@ pub fn DeployPage() -> impl IntoView {
         region: None,
         skip_domain: skip_domain.get(),
         ssh_key: ssh_key.get(),
+        s3: s3_on.get().then(|| S3Settings {
+            endpoint: s3_endpoint.get(),
+            region: s3_region.get(),
+            bucket: s3_bucket.get(),
+            access_key: s3_access.get(),
+            secret_key: s3_secret.get(),
+        }),
     };
 
     Effect::new(move |_| {
@@ -147,7 +165,13 @@ pub fn DeployPage() -> impl IntoView {
             Status::Idle | Status::Submitting | Status::Failed(_) => SavedPhase::Draft,
             Status::Running(job) => SavedPhase::Running { job_id: job.job_id },
             Status::Up(job) => SavedPhase::Up { job },
-            Status::Recipe(recipe) => SavedPhase::Recipe { recipe },
+            // The recipe carries the S3 keys; the copy kept in this browser has them emptied.
+            Status::Recipe(recipe) => SavedPhase::Recipe {
+                recipe: CloudInitRecipe {
+                    yaml: redact_recipe_keys(&recipe.yaml),
+                    url: recipe.url,
+                },
+            },
         };
         let state = SavedWizard {
             version: SAVED_VERSION,
@@ -159,6 +183,11 @@ pub fn DeployPage() -> impl IntoView {
             skip_domain: skip_domain.get(),
             email: email.get(),
             ssh_key: ssh_key.get(),
+            s3_on: s3_on.get(),
+            s3_endpoint: s3_endpoint.get(),
+            s3_region: s3_region.get(),
+            s3_bucket: s3_bucket.get(),
+            layout: LAYOUT,
             phase,
             login_saved: login_saved.get(),
         };
@@ -287,8 +316,10 @@ pub fn DeployPage() -> impl IntoView {
                     return;
                 }
             };
-            // The token is not needed any more; drop it from the page too.
+            // The token and the bucket keys are not needed any more; drop them from the page too.
             set_token.set(String::new());
+            set_s3_access.set(String::new());
+            set_s3_secret.set(String::new());
 
             set_status.set(Status::Running(JobStatus {
                 job_id: accepted.job_id.clone(),
@@ -353,11 +384,18 @@ pub fn DeployPage() -> impl IntoView {
                         class=move || step_class(step.get(), 4)
                         on:click=move |_| set_step.set(4)
                     >
-                        <span class="n">"4"</span>
+                        <span class="n">{move || if step.get() > 4 { "✓" } else { "4" }}</span>
+                        "Storage"
+                    </button>
+                    <button
+                        class=move || step_class(step.get(), 5)
+                        on:click=move |_| set_step.set(5)
+                    >
+                        <span class="n">"5"</span>
                         "Deploy & verify"
                     </button>
                     <div class="stepper-foot tiny muted">
-                        "API tokens stay in memory for the few minutes the server takes to boot, then they are dropped. They are never stored, not on our server and not in this browser."
+                        "API tokens and storage keys stay in memory for the few minutes the server takes to boot, then they are dropped. They are never stored, not on our server and not in this browser. (The server does keep them in its own root-only settings file.)"
                     </div>
                 </aside>
 
@@ -410,7 +448,7 @@ pub fn DeployPage() -> impl IntoView {
                                 </span>
                             </div>
                             <div class="panel-foot">
-                                <span class="tiny muted">"Step 1 of 4"</span>
+                                <span class="tiny muted">"Step 1 of 5"</span>
                                 <button class="button primary" on:click=move |_| set_step.set(2)>
                                     "Choose a host →"
                                 </button>
@@ -631,9 +669,129 @@ pub fn DeployPage() -> impl IntoView {
                             <div class="panel-foot">
                                 <button class="button" on:click=move |_| set_step.set(2)>"← Back"</button>
                                 <button class="button primary" on:click=move |_| set_step.set(4)>
+                                    "Continue →"
+                                </button>
+                            </div>
+                        }.into_any(),
+
+                        4 => view! {
+                            <div class="panel-head">
+                                <div>
+                                    <h2>"Where should the files live?"</h2>
+                                    <p>"Optional. By default files are kept on the server's own disk."</p>
+                                </div>
+                            </div>
+                            <div class="form-grid">
+                                <label class="check">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || s3_on.get()
+                                        on:change=move |ev| set_s3_on.set(event_target_checked(&ev))
+                                    />
+                                    <span>
+                                        "Store files in an S3 bucket"
+                                        <span class="tiny muted">
+                                            " Any S3-compatible storage: Hetzner Object Storage, Backblaze B2, Wasabi, MinIO, Amazon S3. The server mounts it as the files folder; sharing, trash and WebDAV work as usual."
+                                        </span>
+                                    </span>
+                                </label>
+                                {move || if s3_on.get() {
+                                    view! {
+                                        <label class="field-label">
+                                            "Endpoint"
+                                            <span class="hint">"Your provider's S3 address, e.g. fsn1.your-objectstorage.com or s3.us-west-004.backblazeb2.com (https:// is added)."</span>
+                                            <input
+                                                class="field"
+                                                type="text"
+                                                placeholder="fsn1.your-objectstorage.com"
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                prop:value=move || s3_endpoint.get()
+                                                on:input=move |ev| set_s3_endpoint.set(event_target_value(&ev))
+                                            />
+                                        </label>
+                                        <label class="field-label">
+                                            "Region (optional)"
+                                            <span class="hint">"A short code such as fsn1 or eu-central-1. Some providers need it, many ignore it."</span>
+                                            <input
+                                                class="field"
+                                                type="text"
+                                                placeholder="fsn1"
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                prop:value=move || s3_region.get()
+                                                on:input=move |ev| set_s3_region.set(event_target_value(&ev))
+                                            />
+                                        </label>
+                                        <label class="field-label">
+                                            "Bucket"
+                                            <span class="hint">"Create it first at your provider. A bucket of its own is best."</span>
+                                            <input
+                                                class="field"
+                                                type="text"
+                                                placeholder="my-artcraft-files"
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                prop:value=move || s3_bucket.get()
+                                                on:input=move |ev| set_s3_bucket.set(event_target_value(&ev))
+                                            />
+                                        </label>
+                                        <label class="field-label">
+                                            "Access key"
+                                            <span class="hint">"Make a key that can read, write and delete in this bucket only."</span>
+                                            <input
+                                                class="field"
+                                                type="text"
+                                                autocomplete="off"
+                                                spellcheck="false"
+                                                placeholder="access key ID"
+                                                prop:value=move || s3_access.get()
+                                                on:input=move |ev| set_s3_access.set(event_target_value(&ev))
+                                            />
+                                        </label>
+                                        <label class="field-label">
+                                            "Secret key"
+                                            <span class="hint">"Never stored, not even in this browser: after a refresh, paste the access key and secret again. It goes into the server's root-only settings file and is never shown in logs."</span>
+                                            <input
+                                                class="field"
+                                                type="password"
+                                                autocomplete="off"
+                                                placeholder="secret access key"
+                                                prop:value=move || s3_secret.get()
+                                                on:input=move |ev| set_s3_secret.set(event_target_value(&ev))
+                                            />
+                                        </label>
+                                        <div class="note-box warn">
+                                            <span class="ico">"⚠"</span>
+                                            <span class="small">
+                                                "Needs a Linux server with FUSE (every host here has it). Folder renames copy each file inside, and the first open of a file downloads it, so a bucket is slower than the disk. The accounts and settings stay on the server, so back it up as usual. "
+                                                <a href="https://github.com/gheiler/artcraft-cloud/blob/main/docs/storage.md" target="_blank" rel="noopener">"Read the details"</a>"."
+                                            </span>
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    view! { <div></div> }.into_any()
+                                }}
+                            </div>
+                            <div class="panel-foot">
+                                <button class="button" on:click=move |_| set_step.set(3)>"← Back"</button>
+                                <button class="button primary" on:click=move |_| {
+                                    // Say what is wrong here rather than on the last step.
+                                    if s3_on.get_untracked() {
+                                        if let Some(s3) = request().s3 {
+                                            if let Err(e) = s3.validate() {
+                                                set_error.set(Some(e));
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    set_error.set(None);
+                                    set_step.set(5)
+                                }>
                                     "Review →"
                                 </button>
                             </div>
+                            {move || error.get().map(|e| view! { <div class="error-text mt-16">{e}</div> })}
                         }.into_any(),
 
                         _ => view! {
@@ -673,6 +831,14 @@ pub fn DeployPage() -> impl IntoView {
                                     <span class="v">
                                         {move || format!("{} RAM · {} disk or more", mode.get().ram(), mode.get().disk())}
                                     </span>
+                                </div>
+                                <div class="review-row">
+                                    <span class="k">"Files"</span>
+                                    <span class="v">{move || if s3_on.get() {
+                                        format!("S3 bucket {}/{}", s3_endpoint.get().trim().trim_start_matches("https://").trim_end_matches('/'), s3_bucket.get().trim())
+                                    } else {
+                                        "on the server's disk".to_string()
+                                    }}</span>
                                 </div>
                                 {move || (mail() && (skip_domain.get() || domain.get().trim().is_empty())).then(|| view! {
                                     <div class="review-row">
@@ -795,7 +961,16 @@ pub fn DeployPage() -> impl IntoView {
                                                     move |_| copy_to_clipboard(yaml.clone())
                                                 }>"Copy recipe"</button>
                                             </div>
-                                            <pre class="recipe">{yaml}</pre>
+                                            {recipe_lacks_s3_keys(&yaml).then(|| view! {
+                                                <div class="note-box warn">
+                                                    <span class="ico">"⚠"</span>
+                                                    <span class="small">"This recipe came back from this browser, which never keeps the storage keys. Fill in ARTCRAFT_S3_ACCESS_KEY_ID and ARTCRAFT_S3_SECRET_ACCESS_KEY below, or go back and generate it again."</span>
+                                                </div>
+                                            })}
+                                            {s3_on.get_untracked().then(|| view! {
+                                                <div class="tiny muted">"The secret key is hidden on screen. “Copy recipe” copies the real one, and the recipe is not saved with it anywhere."</div>
+                                            })}
+                                            <pre class="recipe">{mask_recipe_secret(&yaml)}</pre>
                                             <div class="tiny muted">
                                                 "No cloud-init box at your host? On the fresh server, save this as artcraft-cloud.yaml and run: sudo cloud-init single --name write_files --file artcraft-cloud.yaml && sudo bash /opt/artcraft/install.sh"
                                             </div>
@@ -827,7 +1002,7 @@ pub fn DeployPage() -> impl IntoView {
 
                             {move || error.get().map(|e| view! { <div class="error-text mt-16">{e}</div> })}
                             {move || matches!(status.get(), Status::Idle | Status::Submitting | Status::Failed(_)).then(|| view! {
-                                <div class="tiny muted mt-16">"Your choices are kept in this browser while you work, so a refresh loses nothing. The API token never is."</div>
+                                <div class="tiny muted mt-16">"Your choices are kept in this browser while you work, so a refresh loses nothing. The API token and the storage keys never are."</div>
                             })}
 
                             <div class="panel-foot">
@@ -836,7 +1011,7 @@ pub fn DeployPage() -> impl IntoView {
                                     if !matches!(status.get_untracked(), Status::Running(_) | Status::Up(_)) {
                                         set_status.set(Status::Idle);
                                     }
-                                    set_step.set(3)
+                                    set_step.set(4)
                                 }>"← Back"</button>
                                 <button
                                     class="button primary"
@@ -874,7 +1049,7 @@ fn SavedNote(cleared: ReadSignal<bool>, on_clear: Callback<()>, login: bool) -> 
                 };
                 view! {
                     <span>
-                        {format!("Saved only in this browser, so a refresh or the link in the address bar brings you back here: {what}. Never the API token, and nothing on our server. ")}
+                        {format!("Saved only in this browser, so a refresh or the link in the address bar brings you back here: {what}. Never the API token or the storage keys, and nothing on our server. ")}
                         <a href="/deploy">"Start a new deploy"</a>
                     </span>
                     <button class="button small" on:click=move |_| on_clear.run(())>"Clear saved data"</button>
