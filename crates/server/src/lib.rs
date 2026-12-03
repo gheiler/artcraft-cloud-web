@@ -235,7 +235,8 @@ async fn cloud_init_recipe(Json(req): Json<DeployRequest>) -> Response {
         return bad_request(e);
     }
     let domain = req.effective_domain();
-    let settings = Settings::new(domain.clone(), &req.email, req.mode);
+    let mut settings = Settings::new(domain.clone(), &req.email, req.mode);
+    settings.s3 = req.s3.clone();
     match cloud_init::render(&settings) {
         Ok(yaml) => Json(CloudInitRecipe {
             yaml,
@@ -304,6 +305,7 @@ async fn run_hetzner(
     let password = cloud_init::generate_password();
     let mut settings = Settings::new(req.effective_domain(), &req.email, req.mode);
     settings.admin_password = Some(password.clone());
+    settings.s3 = req.s3.clone();
     let user_data = cloud_init::render(&settings)?;
     jobs.update(id, |s| {
         s.status = "creating".into();
