@@ -5,7 +5,6 @@
 //! deploy: the server's IP and the generated admin login, because the user needs them after a
 //! refresh; the wizard offers to clear them once they are saved elsewhere.
 
-
 use serde::{Deserialize, Serialize};
 
 use crate::{CloudInitRecipe, DeployMode, JobStatus};
