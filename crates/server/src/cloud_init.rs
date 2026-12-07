@@ -6,7 +6,12 @@
 //! setting in an `.env` block; we only rewrite those `KEY=` lines, with values that were validated
 //! (domain, email) or generated here (password), so nothing user-typed reaches the YAML as-is.
 
-use types::{valid_domain, valid_email, DeployMode, S3Settings};
+use std::io::Write;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use flate2::{write::GzEncoder, Compression};
+
+use types::{valid_domain, valid_email, DeployMode};
 
 pub const TEMPLATE: &str = include_str!("../templates/artcraft-cloud.yaml");
 
@@ -19,9 +24,6 @@ pub struct Settings {
     /// `None` -> generated on the server at first boot.
     pub admin_password: Option<String>,
     pub mail: bool,
-    /// Files in an S3 bucket instead of the server's disk. Needs a recipe that has the
-    /// `ARTCRAFT_S3_*` lines.
-    pub s3: Option<S3Settings>,
 }
 
 impl Settings {
@@ -31,7 +33,6 @@ impl Settings {
             acme_email: Some(email.trim().to_string()).filter(|e| !e.is_empty()),
             admin_password: None,
             mail: mode == DeployMode::DriveMail,
-            s3: None,
         }
     }
 }
@@ -50,7 +51,7 @@ pub fn render(settings: &Settings) -> Result<String, String> {
     if !password.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("invalid password".into());
     }
-    let mut values = vec![
+    let values = [
         ("ARTCRAFT_DOMAIN", domain),
         ("ARTCRAFT_ACME_EMAIL", email),
         ("ARTCRAFT_ADMIN_PASSWORD", password),
@@ -59,28 +60,6 @@ pub fn render(settings: &Settings) -> Result<String, String> {
             if settings.mail { "1" } else { "0" }.to_string(),
         ),
     ];
-    if let Some(s3) = &settings.s3 {
-        // The same checks the wizard makes; they keep anything but plain values out of the
-        // recipe's `.env` (which the shell and Docker Compose both read).
-        s3.validate()?;
-        if !TEMPLATE.contains("ARTCRAFT_S3_ENDPOINT=") {
-            return Err("Storing files in an S3 bucket is not in this recipe version yet.".into());
-        }
-        values.extend([
-            ("ARTCRAFT_STORAGE", "s3".to_string()),
-            ("ARTCRAFT_S3_ENDPOINT", s3.endpoint_clean()),
-            ("ARTCRAFT_S3_REGION", s3.region.trim().to_string()),
-            ("ARTCRAFT_S3_BUCKET", s3.bucket.trim().to_string()),
-            (
-                "ARTCRAFT_S3_ACCESS_KEY_ID",
-                s3.access_key.trim().to_string(),
-            ),
-            (
-                "ARTCRAFT_S3_SECRET_ACCESS_KEY",
-                s3.secret_key.trim().to_string(),
-            ),
-        ]);
-    }
     let mut seen = vec![false; values.len()];
     let mut out = String::with_capacity(TEMPLATE.len() + 128);
     for line in TEMPLATE.lines() {
@@ -104,6 +83,131 @@ pub fn render(settings: &Settings) -> Result<String, String> {
         return Err("the cloud-init template is missing an .env key".into());
     }
     Ok(out)
+}
+
+/// Renders the recipe and compacts its `write_files` entries with `gz+b64` so it stays well
+/// under host `user_data` size limits (e.g. Hetzner's 32 KiB cap).
+pub fn render_compact(settings: &Settings) -> Result<String, String> {
+    compact(&render(settings)?)
+}
+
+/// Strips top-level YAML comments/blank lines and compresses each `write_files` `content: |`
+/// block with cloud-init's native `encoding: gz+b64`, keeping every written file byte-identical.
+pub fn compact(yaml: &str) -> Result<String, String> {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut out = String::with_capacity(yaml.len() / 2);
+    let mut i = 0;
+    if let Some(&first) = lines.first() {
+        out.push_str(first);
+        out.push('\n');
+        i = 1;
+    }
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if line == "write_files:" {
+            out.push_str("write_files:\n");
+            i += 1;
+            i = compact_write_files(&lines, i, &mut out)?;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn compact_write_files(lines: &[&str], mut i: usize, out: &mut String) -> Result<usize, String> {
+    while i < lines.len() {
+        let line = lines[i];
+        if !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("  - ") {
+            out.push_str("- ");
+            out.push_str(rest);
+            out.push('\n');
+            i += 1;
+
+            let mut has_encoding = false;
+            while i < lines.len() {
+                let entry_line = lines[i];
+                if !entry_line.is_empty() && !entry_line.starts_with("    ") {
+                    break;
+                }
+                let entry_trimmed = entry_line.trim();
+                if entry_trimmed.is_empty() || entry_trimmed.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                if entry_trimmed.starts_with("encoding:") {
+                    has_encoding = true;
+                }
+                if !has_encoding
+                    && (entry_line == "    content: |" || entry_line == "    content: |-")
+                {
+                    let strip_trailing_nl = entry_line.ends_with("|-");
+                    i += 1;
+                    let mut body: Vec<&str> = Vec::new();
+                    while i < lines.len() {
+                        let cl = lines[i];
+                        if cl.trim().is_empty() {
+                            body.push("");
+                            i += 1;
+                        } else if let Some(unindented) = cl.strip_prefix("      ") {
+                            body.push(unindented);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    while body.last() == Some(&"") {
+                        body.pop();
+                    }
+                    let mut raw = body.join("\n");
+                    if !strip_trailing_nl && !body.is_empty() {
+                        raw.push('\n');
+                    }
+                    let encoded = gzip_base64(raw.as_bytes())?;
+                    out.push_str("  encoding: gz+b64\n  content: ");
+                    out.push_str(&encoded);
+                    out.push('\n');
+                } else {
+                    out.push_str("  ");
+                    out.push_str(entry_trimmed);
+                    out.push('\n');
+                    i += 1;
+                }
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+        }
+    }
+    Ok(i)
+}
+
+fn gzip_base64(bytes: &[u8]) -> Result<String, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder
+        .write_all(bytes)
+        .map_err(|e| format!("failed to compress cloud-init payload: {e}"))?;
+    let gz = encoder
+        .finish()
+        .map_err(|e| format!("failed to finish cloud-init compression: {e}"))?;
+    Ok(BASE64.encode(gz))
 }
 
 /// A random 24-character alphanumeric password.
@@ -142,10 +246,8 @@ mod tests {
             acme_email: Some("me@example.eu".into()),
             admin_password: Some("Abc123".into()),
             mail: true,
-            s3: None,
         })
         .unwrap();
-        assert!(yaml.starts_with("#cloud-config\n"));
         assert_eq!(
             env_line(&yaml, "ARTCRAFT_DOMAIN"),
             "ARTCRAFT_DOMAIN=cloud.example.eu"
@@ -161,68 +263,6 @@ mod tests {
         assert_eq!(env_line(&yaml, "ARTCRAFT_MAIL"), "ARTCRAFT_MAIL=1");
         // The comment block at the top documents the same keys; it must stay untouched.
         assert!(yaml.contains("#   ARTCRAFT_DOMAIN "));
-    }
-
-    #[test]
-    fn s3_goes_into_the_env_block() {
-        let s3 = S3Settings {
-            endpoint: "https://fsn1.your-objectstorage.com/".into(),
-            region: "fsn1".into(),
-            bucket: "my-files".into(),
-            access_key: "AKIAEXAMPLE0123".into(),
-            secret_key: "Zk3cret+/=_.@-Value9".into(),
-        };
-        let yaml = render(&Settings {
-            s3: Some(s3.clone()),
-            ..Default::default()
-        });
-        // The vendored recipe may predate the S3 lines (scripts/cloud-init.ref): then the wizard
-        // must refuse, never hand out a recipe that quietly keeps files on the disk.
-        if !TEMPLATE.contains("ARTCRAFT_S3_ENDPOINT=") {
-            assert!(yaml.unwrap_err().contains("not in this recipe version"));
-            return;
-        }
-        let yaml = yaml.unwrap();
-        assert_eq!(env_line(&yaml, "ARTCRAFT_STORAGE"), "ARTCRAFT_STORAGE=s3");
-        assert_eq!(
-            env_line(&yaml, "ARTCRAFT_S3_ENDPOINT"),
-            "ARTCRAFT_S3_ENDPOINT=https://fsn1.your-objectstorage.com"
-        );
-        assert_eq!(
-            env_line(&yaml, "ARTCRAFT_S3_REGION"),
-            "ARTCRAFT_S3_REGION=fsn1"
-        );
-        assert_eq!(
-            env_line(&yaml, "ARTCRAFT_S3_BUCKET"),
-            "ARTCRAFT_S3_BUCKET=my-files"
-        );
-        assert_eq!(
-            env_line(&yaml, "ARTCRAFT_S3_ACCESS_KEY_ID"),
-            "ARTCRAFT_S3_ACCESS_KEY_ID=AKIAEXAMPLE0123"
-        );
-        assert_eq!(
-            env_line(&yaml, "ARTCRAFT_S3_SECRET_ACCESS_KEY"),
-            "ARTCRAFT_S3_SECRET_ACCESS_KEY=Zk3cret+/=_.@-Value9"
-        );
-        // Everything else in the recipe is as without S3, and the secret appears exactly once.
-        let plain = render(&Settings::default()).unwrap();
-        assert_eq!(yaml.lines().count(), plain.lines().count());
-        assert_eq!(yaml.matches("Zk3cret").count(), 1);
-        assert!(!plain.contains("Zk3cret"));
-        // Without the S3 step the recipe keeps local storage.
-        assert_eq!(
-            env_line(&plain, "ARTCRAFT_STORAGE"),
-            "ARTCRAFT_STORAGE=local"
-        );
-        // A value that is not plain is refused rather than written into the YAML.
-        let mut bad = s3;
-        bad.secret_key = "x\n      - runcmd".into();
-        let err = render(&Settings {
-            s3: Some(bad),
-            ..Default::default()
-        })
-        .unwrap_err();
-        assert!(!err.contains("runcmd"), "{err}");
     }
 
     #[test]
@@ -252,5 +292,74 @@ mod tests {
         assert_eq!(a.len(), 24);
         assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
         assert_ne!(a, generate_password());
+    }
+
+    #[test]
+    fn compact_round_trips_every_file_and_fits_hetzner_limit() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let settings = Settings {
+            domain: Some("cloud.very-long-example-domain.example.eu".into()),
+            acme_email: Some("admin@very-long-example-domain.example.eu".into()),
+            admin_password: Some(generate_password()),
+            mail: true,
+        };
+        let plain = render(&settings).unwrap();
+        let compacted = compact(&plain).unwrap();
+
+        assert!(compacted.starts_with("#cloud-config\n"));
+        assert!(
+            compacted.len() <= crate::providers::hetzner::MAX_USER_DATA_BYTES,
+            "compacted user_data is {} bytes, exceeds Hetzner's {} byte limit",
+            compacted.len(),
+            crate::providers::hetzner::MAX_USER_DATA_BYTES
+        );
+        assert!(compacted.contains("runcmd:\n  - [bash, /opt/artcraft/install.sh]\n"));
+        assert!(compacted.contains("final_message: "));
+
+        // Decode every gz+b64 entry and confirm the rendered files match byte-for-byte.
+        let mut decoded_files: Vec<(String, String)> = Vec::new();
+        let mut lines = compacted.lines().peekable();
+        while let Some(line) = lines.next() {
+            if let Some(path) = line.strip_prefix("- path: ") {
+                let mut encoding = None;
+                let mut content = None;
+                while let Some(&next) = lines.peek() {
+                    if !next.starts_with("  ") {
+                        break;
+                    }
+                    let l = lines.next().unwrap().trim();
+                    if let Some(e) = l.strip_prefix("encoding: ") {
+                        encoding = Some(e.to_string());
+                    } else if let Some(c) = l.strip_prefix("content: ") {
+                        content = Some(c.to_string());
+                    }
+                }
+                assert_eq!(encoding.as_deref(), Some("gz+b64"), "{path}");
+                let gz = BASE64.decode(content.unwrap()).unwrap();
+                let mut text = String::new();
+                GzDecoder::new(&gz[..]).read_to_string(&mut text).unwrap();
+                decoded_files.push((path.to_string(), text));
+            }
+        }
+        assert_eq!(decoded_files.len(), 7);
+
+        let env = &decoded_files
+            .iter()
+            .find(|(p, _)| p == "/opt/artcraft/.env")
+            .unwrap()
+            .1;
+        assert!(env.contains("ARTCRAFT_DOMAIN=cloud.very-long-example-domain.example.eu\n"));
+        // Buckets are added in the app's Storages page; the recipe has no S3 lines at all.
+        assert!(!env.contains("ARTCRAFT_S3"));
+
+        let install = &decoded_files
+            .iter()
+            .find(|(p, _)| p == "/opt/artcraft/install.sh")
+            .unwrap()
+            .1;
+        assert!(install.starts_with("#!/usr/bin/env bash\n"));
+        assert!(install.ends_with("docker compose -f $root/compose.yaml logs\"\n"));
     }
 }

@@ -293,125 +293,6 @@ pub struct DeployRequest {
     /// server. One-click hosts add it through their API, so the host sends no root password.
     #[serde(default)]
     pub ssh_key: String,
-    /// Optional: keep everyone's files in an S3-compatible bucket instead of the server's disk.
-    #[serde(default)]
-    pub s3: Option<S3Settings>,
-}
-
-/// An S3-compatible bucket for the files folder (artcraftCloud's `docs/storage.md`). The two keys
-/// go into the recipe's root-only `.env` on the new server; like the host API token they are never
-/// stored (not in this browser, not on our server) or logged.
-#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
-pub struct S3Settings {
-    /// `fsn1.your-objectstorage.com`, optionally with `https://` or `http://`, and a `:port`.
-    #[serde(default)]
-    pub endpoint: String,
-    /// Optional for most providers (`fsn1`, `eu-central-1`).
-    #[serde(default)]
-    pub region: String,
-    #[serde(default)]
-    pub bucket: String,
-    #[serde(default)]
-    pub access_key: String,
-    #[serde(default)]
-    pub secret_key: String,
-}
-
-// Hand-written so the secret can never end up in a log line.
-impl std::fmt::Debug for S3Settings {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("S3Settings")
-            .field("endpoint", &self.endpoint)
-            .field("region", &self.region)
-            .field("bucket", &self.bucket)
-            .field("access_key", &"<redacted>")
-            .field("secret_key", &"<redacted>")
-            .finish()
-    }
-}
-
-/// The access keys may only use characters that the recipe's `.env`, the shell and Docker Compose
-/// all read literally. Real keys do.
-pub fn valid_s3_key(k: &str) -> bool {
-    !k.is_empty()
-        && k.len() <= 256
-        && k.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+/=_.@-".contains(c))
-}
-
-/// 3 to 63 characters: lowercase letters, digits, dots and dashes, starting and ending with a
-/// letter or digit (what the recipe accepts).
-pub fn valid_s3_bucket(b: &str) -> bool {
-    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-    (3..=63).contains(&b.len())
-        && b.chars().all(|c| ok(c) || c == '.' || c == '-')
-        && b.chars().next().is_some_and(ok)
-        && b.chars().last().is_some_and(ok)
-}
-
-impl S3Settings {
-    /// The endpoint without a trailing slash and without spaces around it.
-    pub fn endpoint_clean(&self) -> String {
-        self.endpoint.trim().trim_end_matches('/').to_string()
-    }
-
-    /// Checks every field; the error is user-facing and never contains a key.
-    pub fn validate(&self) -> Result<(), String> {
-        let endpoint = self.endpoint_clean();
-        let (plain_http, rest) = match endpoint
-            .strip_prefix("https://")
-            .map(|r| (false, r))
-            .or_else(|| endpoint.strip_prefix("http://").map(|r| (true, r)))
-        {
-            Some(v) => v,
-            None => (false, endpoint.as_str()),
-        };
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (rest, None),
-        };
-        // A provider has a real domain; a single-word host (a MinIO on a private network) only
-        // makes sense over plain http.
-        let host_ok = if plain_http {
-            !host.is_empty()
-                && host.len() <= 253
-                && !host.starts_with(['-', '.'])
-                && !host.ends_with(['-', '.'])
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
-        } else {
-            valid_domain(host)
-        };
-        if !host_ok
-            || port.is_some_and(|p| {
-                !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
-            })
-        {
-            return Err("The endpoint should be a host name such as fsn1.your-objectstorage.com (https:// is added; use http://host:9000 only for a MinIO on a private network).".into());
-        }
-        let region = self.region.trim();
-        if region.len() > 40
-            || !region
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-        {
-            return Err("The region should be a short code such as fsn1 or eu-central-1.".into());
-        }
-        if !valid_s3_bucket(self.bucket.trim()) {
-            return Err(
-                "The bucket name should be 3 to 63 lowercase letters, digits, dots or dashes."
-                    .into(),
-            );
-        }
-        if !valid_s3_key(self.access_key.trim()) {
-            return Err("The access key is missing or has a character other than letters, digits and + / = _ . @ - .".into());
-        }
-        if !valid_s3_key(self.secret_key.trim()) {
-            return Err("The secret key is missing or has a character other than letters, digits and + / = _ . @ - .".into());
-        }
-        Ok(())
-    }
 }
 
 // Hand-written so the API token can never end up in a log line.
@@ -433,7 +314,6 @@ impl std::fmt::Debug for DeployRequest {
             .field("region", &self.region)
             .field("skip_domain", &self.skip_domain)
             .field("ssh_key", &(!self.ssh_key.trim().is_empty()))
-            .field("s3", &self.s3)
             .finish()
     }
 }
@@ -468,9 +348,6 @@ impl DeployRequest {
             return Err("That email address does not look right.".into());
         }
         ssh_public_key(&self.ssh_key)?;
-        if let Some(s3) = &self.s3 {
-            s3.validate()?;
-        }
         Ok(())
     }
 }
@@ -1124,7 +1001,6 @@ mod tests {
             region: None,
             skip_domain: false,
             ssh_key: String::new(),
-            s3: None,
         };
         assert!(r.validate().is_ok());
         assert_eq!(r.effective_domain().as_deref(), Some("cloud.example.eu"));
@@ -1177,117 +1053,11 @@ mod tests {
             region: None,
             skip_domain: true,
             ssh_key: "not a key".into(),
-            s3: None,
         };
         assert!(r.validate().is_err());
         r.ssh_key = format!("ssh-ed25519 {body}");
         assert!(r.validate().is_ok());
         assert!(format!("{r:?}").contains("ssh_key: true"));
-    }
-
-    fn s3() -> S3Settings {
-        S3Settings {
-            endpoint: "fsn1.your-objectstorage.com".into(),
-            region: "fsn1".into(),
-            bucket: "my-files".into(),
-            access_key: "AKIAEXAMPLE0123".into(),
-            secret_key: "Zk3cret+/=_.@-Value9".into(),
-        }
-    }
-
-    #[test]
-    fn s3_settings_are_checked_and_never_printed() {
-        assert!(s3().validate().is_ok());
-        let mut r = DeployRequest {
-            provider: "hetzner".into(),
-            mode: DeployMode::Drive,
-            domain: String::new(),
-            email: String::new(),
-            api_token: String::new(),
-            region: None,
-            skip_domain: true,
-            ssh_key: String::new(),
-            s3: Some(s3()),
-        };
-        assert!(r.validate().is_ok());
-        let debug = format!("{r:?}");
-        assert!(
-            !debug.contains("Zk3cret") && !debug.contains("AKIAEXAMPLE"),
-            "{debug}"
-        );
-        assert!(debug.contains("my-files"));
-        // An old client that sends no s3 field still works.
-        let old: DeployRequest =
-            serde_json::from_str(r#"{"provider":"hetzner","mode":"drive","skip_domain":true}"#)
-                .unwrap();
-        assert!(old.s3.is_none());
-        // Endpoints: with or without a scheme and a port; plain http for a private MinIO only.
-        for good in [
-            "s3.eu-central-003.backblazeb2.com",
-            "https://s3.example.com/",
-            "  s3.example.com:9000 ",
-            "http://minio:9000",
-            "http://10.0.0.5:9000",
-        ] {
-            let mut x = s3();
-            x.endpoint = good.into();
-            assert!(x.validate().is_ok(), "{good}");
-        }
-        for bad in [
-            "",
-            "minio",
-            "https://minio",
-            "ftp://s3.example.com",
-            "s3.example.com/path",
-            "s3.exa mple.com",
-            "s3.example.com:",
-            "s3.example.com:99999",
-            "s3.example.com:80x",
-            "-s3.example.com",
-            "s3.example.com\n- x",
-        ] {
-            let mut x = s3();
-            x.endpoint = bad.into();
-            assert!(x.validate().is_err(), "{bad:?}");
-        }
-        for bad in [
-            "",
-            "ab",
-            "My-Bucket",
-            "-bucket",
-            "bucket-",
-            "my_bucket",
-            "a b c",
-        ] {
-            let mut x = s3();
-            x.bucket = bad.into();
-            assert!(x.validate().is_err(), "{bad:?}");
-        }
-        for bad in [
-            "",
-            "has space",
-            "quo\"te",
-            "dollar$",
-            "back`tick",
-            "new\nline",
-            "hash#",
-            "semi;colon",
-        ] {
-            let mut x = s3();
-            x.secret_key = bad.into();
-            let err = x.validate().unwrap_err();
-            assert!(!err.contains(bad.trim()) || bad.is_empty(), "{err}");
-            let mut x = s3();
-            x.access_key = bad.into();
-            assert!(x.validate().is_err(), "{bad:?}");
-        }
-        let mut x = s3();
-        x.region = String::new();
-        assert!(x.validate().is_ok());
-        x.region = "eu central".into();
-        assert!(x.validate().is_err());
-        r.s3.as_mut().unwrap().bucket = "X".into();
-        assert!(r.validate().is_err());
     }
 
     #[test]

@@ -378,6 +378,17 @@ async fn fake_hetzner() -> (
         .route(
             "/servers",
             post(|State(seen): State<Arc<Mutex<Vec<serde_json::Value>>>>, Json(b): Json<serde_json::Value>| async move {
+                if b["user_data"].as_str().is_some_and(|u| u.len() > providers::hetzner::MAX_USER_DATA_BYTES) {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({
+                            "error": {
+                                "code": "invalid_input",
+                                "message": "invalid input in field 'user_data'"
+                            }
+                        })),
+                    );
+                }
                 seen.lock().unwrap().push(b);
                 (StatusCode::CREATED, Json(serde_json::json!({
                     "server": {"id": 5, "status": "initializing", "public_net": {"ipv4": {"ip": "203.0.113.20"}}},
@@ -444,4 +455,11 @@ async fn one_click_with_an_ssh_key_uploads_it_and_uses_it() {
         serde_json::Value::from(key)
     );
     assert_eq!(seen[1]["ssh_keys"], serde_json::json!([77]));
+    let user_data = seen[1]["user_data"].as_str().unwrap();
+    assert!(
+        user_data.len() <= providers::hetzner::MAX_USER_DATA_BYTES,
+        "user_data was {} bytes",
+        user_data.len()
+    );
+    assert!(user_data.contains("encoding: gz+b64"));
 }
