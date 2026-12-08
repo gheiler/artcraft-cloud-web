@@ -5,7 +5,7 @@ use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use types::saved::{SavedPhase, SavedWizard, SAVED_VERSION};
+use types::saved::{back_from, step_of, SavedPhase, SavedWizard, LAST_STEP, LAYOUT, SAVED_VERSION};
 use types::{
     dns_plan, normalize_host, valid_domain, CloudInitRecipe, DeployAccepted, DeployMode,
     DeployRequest, DnsPlan, DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
@@ -159,6 +159,7 @@ pub fn DeployPage() -> impl IntoView {
             skip_domain: skip_domain.get(),
             email: email.get(),
             ssh_key: ssh_key.get(),
+            layout: LAYOUT,
             phase,
             login_saved: login_saved.get(),
         };
@@ -357,7 +358,7 @@ pub fn DeployPage() -> impl IntoView {
                         "Deploy & verify"
                     </button>
                     <div class="stepper-foot tiny muted">
-                        "API tokens stay in memory for the few minutes the server takes to boot, then they are dropped. They are never stored, not on our server and not in this browser."
+                        "The API token stays in memory for the few minutes the server takes to boot, then it is dropped. It is never stored, not on our server and not in this browser."
                     </div>
                 </aside>
 
@@ -410,7 +411,7 @@ pub fn DeployPage() -> impl IntoView {
                                 </span>
                             </div>
                             <div class="panel-foot">
-                                <span class="tiny muted">"Step 1 of 4"</span>
+                                <span class="tiny muted">{step_of(1)}</span>
                                 <button class="button primary" on:click=move |_| set_step.set(2)>
                                     "Choose a host →"
                                 </button>
@@ -631,7 +632,7 @@ pub fn DeployPage() -> impl IntoView {
                             <div class="panel-foot">
                                 <button class="button" on:click=move |_| set_step.set(2)>"← Back"</button>
                                 <button class="button primary" on:click=move |_| set_step.set(4)>
-                                    "Review →"
+                                    "Continue →"
                                 </button>
                             </div>
                         }.into_any(),
@@ -674,6 +675,10 @@ pub fn DeployPage() -> impl IntoView {
                                         {move || format!("{} RAM · {} disk or more", mode.get().ram(), mode.get().disk())}
                                     </span>
                                 </div>
+                                <div class="review-row">
+                                    <span class="k">"Files"</span>
+                                    <span class="v">"on the server's disk"</span>
+                                </div>
                                 {move || (mail() && (skip_domain.get() || domain.get().trim().is_empty())).then(|| view! {
                                     <div class="review-row">
                                         <span class="k">"Mail"</span>
@@ -694,6 +699,14 @@ pub fn DeployPage() -> impl IntoView {
                                         }}</span>
                                     </div>
                                 })}
+                            </div>
+
+                            <div class="note-box">
+                                <span class="ico">"ⓘ"</span>
+                                <span>
+                                    "Files start on the server's disk. Once it is running you can add extra S3-compatible storages (Hetzner Object Storage, Backblaze B2, Wasabi, MinIO, Amazon S3) in the app under Storages, and even move everyone's files there. "
+                                    <a href="https://github.com/gheiler/artcraft-cloud/blob/main/docs/storage.md" target="_blank" rel="noopener">"How storage works"</a>"."
+                                </span>
                             </div>
 
                             {move || match status.get() {
@@ -836,7 +849,7 @@ pub fn DeployPage() -> impl IntoView {
                                     if !matches!(status.get_untracked(), Status::Running(_) | Status::Up(_)) {
                                         set_status.set(Status::Idle);
                                     }
-                                    set_step.set(3)
+                                    set_step.set(back_from(LAST_STEP))
                                 }>"← Back"</button>
                                 <button
                                     class="button primary"

@@ -9,6 +9,8 @@ use serde::Deserialize;
 use super::CreatedServer;
 
 pub const API: &str = "https://api.hetzner.cloud/v1";
+/// Hetzner Cloud rejects `POST /servers` requests whose `user_data` exceeds 32 KiB.
+pub const MAX_USER_DATA_BYTES: usize = 32 * 1024;
 
 /// x86 only: the artcraftCloud image is built for linux/amd64. Cheapest first. Hetzner often has
 /// no capacity for the cost-optimized CX types, so we fall through to regular-performance ones.
@@ -338,6 +340,17 @@ mod tests {
                         if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer good") {
                             return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": {"code": "unauthorized", "message": "unable to authenticate"}})));
                         }
+                        if body["user_data"].as_str().is_some_and(|u| u.len() > MAX_USER_DATA_BYTES) {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({
+                                    "error": {
+                                        "code": "invalid_input",
+                                        "message": "invalid input in field 'user_data'"
+                                    }
+                                })),
+                            );
+                        }
                         let n = {
                             let mut s = seen.lock().unwrap();
                             s.push(body.clone());
@@ -453,5 +466,34 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("did not accept the API token"), "{err}");
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_user_data_is_rejected_and_compacted_recipe_fits() {
+        let (base, _seen) = mock(0).await;
+        let oversized = "#cloud-config\n".to_string() + &"x".repeat(MAX_USER_DATA_BYTES);
+        let err = Hetzner::with_base(&base)
+            .create_server("good", "acc-test", &oversized, &[], None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid input in field 'user_data'"), "{err}");
+
+        let user_data = crate::cloud_init::render_compact(&crate::cloud_init::Settings {
+            domain: Some("cloud.example.eu".into()),
+            acme_email: Some("me@example.eu".into()),
+            admin_password: Some(crate::cloud_init::generate_password()),
+            mail: true,
+        })
+        .unwrap();
+        assert!(
+            user_data.len() <= MAX_USER_DATA_BYTES,
+            "user_data is {} bytes",
+            user_data.len()
+        );
+        let server = Hetzner::with_base(&base)
+            .create_server("good", "acc-test", &user_data, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(server.id, 42);
     }
 }
