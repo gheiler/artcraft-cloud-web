@@ -304,7 +304,7 @@ async fn run_hetzner(
     let password = cloud_init::generate_password();
     let mut settings = Settings::new(req.effective_domain(), &req.email, req.mode);
     settings.admin_password = Some(password.clone());
-    let user_data = cloud_init::render(&settings)?;
+    let user_data = cloud_init::render_compact(&settings)?;
     jobs.update(id, |s| {
         s.status = "creating".into();
         s.detail = Some("Asking Hetzner for a server".into());

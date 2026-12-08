@@ -21,7 +21,8 @@ pub fn GuidePage() -> impl IntoView {
                         <a href="#compose">"3. By hand: Compose + Caddy"</a>
                         <a href="#dns">"4. DNS records"</a>
                         <a href="#mail">"5. Mail & Port 25"</a>
-                        <a href="#backups">"6. Backups"</a>
+                        <a href="#storages">"6. Storages: files in an S3 bucket"</a>
+                        <a href="#backups">"7. Backups"</a>
                     </nav>
 
                     <div class="prose">
@@ -29,8 +30,8 @@ pub fn GuidePage() -> impl IntoView {
                         <ul>
                             <li>"A fresh Ubuntu 24.04 or Debian 12 x86_64 VPS with at least 1 GB RAM (2 GB for mail)."</li>
                             <li>"A domain, with access to its DNS records."</li>
-                            <li>"Ports 22, 80 and 443 open. Add 25, 465, 587 and 993 for mail."</li>
-                            <li>"About 20 GB of disk for Drive-only, 40 GB with mail."</li>
+                            <li>"Ports 22, 80 and 443 open. Add 25, 465 and 993 for mail (the stack does not expose 587)."</li>
+                            <li>"About 20 GB of disk for Drive-only, 40 GB with mail — less if the files live in an S3 bucket instead (see 6)."</li>
                         </ul>
 
                         <h2 id="recipe">"2. The cloud-init recipe"</h2>
@@ -132,18 +133,88 @@ port = 587
 tls = "starttls"
 "#}</code></pre>
 
-                        <h2 id="backups">"6. Backups"</h2>
+                        <h2 id="storages">"6. Storages: files in an S3 bucket"</h2>
                         <p>
-                            "Everything lives under " <code>"/opt/artcraft/data"</code> ": files, the
-                            SQLite database, and mail. Back it up like any directory:"
+                            "By default every file is a plain folder under "
+                            <code>"/opt/artcraft/data"</code>
+                            " on the server's disk, and nothing needs setting up. When the disk gets
+                            tight, or you want the files off the box entirely, artcraftCloud can keep
+                            them in an "
+                            <b>"S3-compatible bucket"</b>
+                            " instead: Hetzner Object Storage, Backblaze B2, Wasabi, MinIO or Amazon S3.
+                            The app talks to the bucket itself over HTTPS with signed requests — no
+                            FUSE, no rclone container, no mount."
+                        </p>
+                        <ul>
+                            <li>"Buckets are added " <b>"live, from the app"</b> ": sign in as an admin and open "
+                                <b>"Storages"</b> " in the admin menu. No SSH, no .env, no restart."</li>
+                            <li>"Fill in endpoint, bucket, optional region and prefix, and the two keys, then press "
+                                <b>"Test connection"</b> " — it does one read and one write against the
+                                bucket before anything is saved."</li>
+                            <li>"The keys are " <b>"sealed in the database"</b> " with the server's secret key:
+                                never sent to the browser, never logged, never in .env or a Compose file."</li>
+                            <li>"Each person's files live under their own prefix in the bucket, folders are
+                                zero-byte markers, so the bucket stays a plain, portable copy that any S3
+                                tool can read."</li>
+                            <li>"You choose who may use a bucket (everyone, or picked people under People),
+                                and which storage " <b>"new people start in"</b> ". People see a storage
+                                picker in the Drive and can switch between the ones they are allowed to use;
+                                the choice survives reloads and shared links."</li>
+                        </ul>
+                        <p>
+                            "The server's disk stays available as a storage of its own: it can be renamed,
+                            granted per person and set as the home storage, but not removed — the database
+                            and apps live beside it. Removing a bucket storage removes its files for good,
+                            and its people fall back to the server's disk."
+                        </p>
+                        <p>
+                            "Two limits to know: renaming or moving a " <i>"folder"</i> " in a bucket costs
+                            one server-side copy per file inside (fast for hundreds, minutes for hundreds
+                            of thousands), and buckets report no free space, so quotas live at the
+                            provider. Full details, providers and limits: "
+                            <a href="https://github.com/gheiler/artcraft-cloud/blob/main/docs/storage.md" target="_blank" rel="noopener">
+                                <code>"docs/storage.md"</code>
+                            </a> "."
+                        </p>
+
+                        <h2 id="backups">"7. Backups"</h2>
+                        <p>
+                            "The app keeps everything under " <code>"/opt/artcraft/data"</code> " — the SQLite
+                            database, the secret key and the files (as long as they are on the server's disk
+                            rather than in a bucket). Back it up like any directory:"
                         </p>
                         <pre><code>{r#"rsync -a --delete /opt/artcraft/data/ backup-host:/srv/artcraft/
 # or, on the same box:
 tar czf /var/backups/artcraft-$(date +%F).tgz -C /opt/artcraft data
 "#}</code></pre>
                         <p>
-                            "Because the drive stores plain folders, you can also pull individual
-                            files over WebDAV or SFTP without a special tool."
+                            "Mail is not in there: Stalwart keeps its mailboxes in the Docker volume "
+                            <code>"stalwart-data"</code> " and its settings in " <code>"stalwart-config"</code>
+                            " (on disk as " <code>"artcraft_stalwart-data"</code> " and "
+                            <code>"artcraft_stalwart-config"</code> " when the stack runs from "
+                            <code>"/opt/artcraft"</code> "). Stop Stalwart for a moment so its database is
+                            consistent, archive both volumes through its container, and start it again:"
+                        </p>
+                        <pre><code>{r#"cd /opt/artcraft
+docker compose --profile mail stop stalwart
+docker run --rm --volumes-from artcraft-mail -v /var/backups:/backup alpine \
+  tar czf /backup/artcraft-mail-$(date +%F).tgz -C / var/lib/stalwart etc/stalwart
+docker compose --profile mail start stalwart
+"#}</code></pre>
+                        <p>
+                            "To restore, stop Stalwart, run the same container with "
+                            <code>"tar xzf /backup/artcraft-mail-<date>.tgz -C /"</code>
+                            " instead (the container exists once install.sh has run with mail on), and start it again."
+                        </p>
+                        <p>
+                            "With an S3 storage, the bucket holds the files but not the accounts: keep the
+                            " <code>"/opt/artcraft/data"</code> " backup for the database and secret key, and
+                            back the files up at the provider (replication, or "
+                            <code>"rclone sync"</code> " to a second bucket)."
+                        </p>
+                        <p>
+                            "Because the drive stores plain folders, you can also pull individual files
+                            over WebDAV or SFTP without a special tool."
                         </p>
 
                         <div class="cta-band mt-40">

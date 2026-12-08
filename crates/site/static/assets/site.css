@@ -388,7 +388,7 @@ table.data .price { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .note-box.info { background: var(--primary-faint); border-color: color-mix(in srgb, var(--primary-strong) 30%, transparent); }
 .note-box .ico { flex: none; margin-top: 1px; }
 
-.review { display: grid; gap: 0; border: 1px solid var(--line); border-radius: var(--radius-16); overflow: hidden; }
+.review { display: grid; gap: 0; border: 1px solid var(--line); border-radius: var(--radius-16); overflow: hidden; margin-bottom: var(--space-20); }
 .review-row { display: flex; justify-content: space-between; gap: var(--space-16); padding: var(--space-12) var(--space-16); border-bottom: 1px solid var(--surface-2); font-size: var(--text-14); }
 .review-row:last-child { border-bottom: 0; }
 .review-row .k { color: var(--text-2); }
