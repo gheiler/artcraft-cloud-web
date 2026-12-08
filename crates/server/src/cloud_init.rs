@@ -93,28 +93,42 @@ pub fn render_compact(settings: &Settings) -> Result<String, String> {
 
 /// Strips top-level YAML comments/blank lines and compresses each `write_files` `content: |`
 /// block with cloud-init's native `encoding: gz+b64`, keeping every written file byte-identical.
+///
+/// This rewrites lines; it is not a YAML parser. So it accepts only the line shapes it knows
+/// (the ones the recipe uses) and returns `Err` on anything else, such as a block scalar outside
+/// `write_files`, nested keys in an entry, `content: |+` or an entry that is already encoded,
+/// instead of changing what the YAML means. `scripts/sync-cloud-init.sh` brings in new recipe
+/// versions as they are; if one uses a new shape, the tests fail here before a deploy does.
 pub fn compact(yaml: &str) -> Result<String, String> {
     let lines: Vec<&str> = yaml.lines().collect();
-    let mut out = String::with_capacity(yaml.len() / 2);
-    let mut i = 0;
-    if let Some(&first) = lines.first() {
-        out.push_str(first);
-        out.push('\n');
-        i = 1;
+    if lines.first() != Some(&"#cloud-config") {
+        return Err("the cloud-init recipe must start with #cloud-config".into());
     }
-
+    let mut out = String::with_capacity(yaml.len() / 2);
+    out.push_str("#cloud-config\n");
+    let mut i = 1;
     while i < lines.len() {
         let line = lines[i];
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            // Safe to drop: no block scalar, where these would be content, is accepted below.
             i += 1;
             continue;
         }
         if line == "write_files:" {
             out.push_str("write_files:\n");
-            i += 1;
-            i = compact_write_files(&lines, i, &mut out)?;
+            i = compact_write_files(&lines, i + 1, &mut out)?;
             continue;
+        }
+        let known = if let Some(item) = line.strip_prefix("  - ") {
+            plain_value(item)
+        } else if !line.starts_with(' ') {
+            key_value(line).is_some_and(|(_, v)| v.is_empty() || plain_value(v))
+        } else {
+            false
+        };
+        if !known {
+            return Err(unrecognised(i, line));
         }
         out.push_str(line);
         out.push('\n');
@@ -123,80 +137,157 @@ pub fn compact(yaml: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The entries of `write_files:` (from line `i`), each `  - key: value` then `    key: value`.
 fn compact_write_files(lines: &[&str], mut i: usize, out: &mut String) -> Result<usize, String> {
     while i < lines.len() {
         let line = lines[i];
-        if !line.is_empty() && !line.starts_with(' ') {
-            break;
-        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             i += 1;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("  - ") {
-            out.push_str("- ");
-            out.push_str(rest);
-            out.push('\n');
-            i += 1;
-
-            let mut has_encoding = false;
-            while i < lines.len() {
-                let entry_line = lines[i];
-                if !entry_line.is_empty() && !entry_line.starts_with("    ") {
-                    break;
-                }
-                let entry_trimmed = entry_line.trim();
-                if entry_trimmed.is_empty() || entry_trimmed.starts_with('#') {
-                    i += 1;
-                    continue;
-                }
-                if entry_trimmed.starts_with("encoding:") {
-                    has_encoding = true;
-                }
-                if !has_encoding
-                    && (entry_line == "    content: |" || entry_line == "    content: |-")
-                {
-                    let strip_trailing_nl = entry_line.ends_with("|-");
-                    i += 1;
-                    let mut body: Vec<&str> = Vec::new();
-                    while i < lines.len() {
-                        let cl = lines[i];
-                        if cl.trim().is_empty() {
-                            body.push("");
-                            i += 1;
-                        } else if let Some(unindented) = cl.strip_prefix("      ") {
-                            body.push(unindented);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    while body.last() == Some(&"") {
-                        body.pop();
-                    }
-                    let mut raw = body.join("\n");
-                    if !strip_trailing_nl && !body.is_empty() {
-                        raw.push('\n');
-                    }
-                    let encoded = gzip_base64(raw.as_bytes())?;
-                    out.push_str("  encoding: gz+b64\n  content: ");
-                    out.push_str(&encoded);
-                    out.push('\n');
-                } else {
-                    out.push_str("  ");
-                    out.push_str(entry_trimmed);
-                    out.push('\n');
-                    i += 1;
-                }
-            }
-        } else {
-            out.push_str(line);
-            out.push('\n');
-            i += 1;
+        if !line.starts_with(' ') {
+            break;
         }
+        let Some(first) = line.strip_prefix("  - ") else {
+            return Err(unrecognised(i, line));
+        };
+        i = compact_entry(lines, i, first, out)?;
     }
     Ok(i)
+}
+
+/// One `write_files` entry starting at line `start` (whose text after `  - ` is `first`);
+/// returns the line after it.
+fn compact_entry(
+    lines: &[&str],
+    start: usize,
+    first: &str,
+    out: &mut String,
+) -> Result<usize, String> {
+    let (mut at, mut text) = (start, first);
+    let mut lead = "- ";
+    let mut has_content = false;
+    loop {
+        let (key, value) = key_value(text).ok_or_else(|| unrecognised(at, lines[at]))?;
+        let mut next = at + 1;
+        match key {
+            "encoding" => {
+                return Err(format!(
+                    "cloud-init line {}: this write_files entry is already encoded; compact() \
+                     would encode it twice",
+                    at + 1
+                ))
+            }
+            "content" => {
+                let strip_trailing_nl = match value {
+                    "|" => false,
+                    "|-" => true,
+                    _ => return Err(unrecognised(at, lines[at])),
+                };
+                if has_content {
+                    return Err(unrecognised(at, lines[at]));
+                }
+                has_content = true;
+                let (body, after) = block_body(lines, at + 1)?;
+                let mut raw = body.join("\n");
+                if !strip_trailing_nl && !body.is_empty() {
+                    raw.push('\n');
+                }
+                out.push_str(lead);
+                out.push_str("encoding: gz+b64\n  content: ");
+                out.push_str(&gzip_base64(raw.as_bytes())?);
+                out.push('\n');
+                next = after;
+            }
+            // An empty value would start nested keys (`source:` -> `uri:`).
+            _ if value.is_empty() || !plain_value(value) => {
+                return Err(unrecognised(at, lines[at]))
+            }
+            _ => {
+                out.push_str(lead);
+                out.push_str(text);
+                out.push('\n');
+            }
+        }
+        lead = "  ";
+        while next < lines.len() && {
+            let t = lines[next].trim();
+            t.is_empty() || (t.starts_with('#') && lines[next].starts_with("    "))
+        } {
+            next += 1;
+        }
+        match lines.get(next).and_then(|l| l.strip_prefix("    ")) {
+            Some(rest) if !rest.starts_with(' ') => (at, text) = (next, rest),
+            Some(_) => return Err(unrecognised(next, lines[next])),
+            None => return Ok(next),
+        }
+    }
+}
+
+/// The lines of a `content: |` block (6-space indent) from line `i`, unindented with trailing
+/// empty lines removed, and the line after the block.
+fn block_body<'a>(lines: &[&'a str], mut i: usize) -> Result<(Vec<&'a str>, usize), String> {
+    let mut body: Vec<&str> = Vec::new();
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim().is_empty() {
+            // Spaces past the block's indent would be content; tabs are not indentation.
+            if line.len() > 6 || line.contains('\t') {
+                return Err(unrecognised(i, "a whitespace-only line inside a block"));
+            }
+            body.push("");
+        } else if let Some(rest) = line.strip_prefix("      ") {
+            if rest.starts_with(' ') && body.iter().all(|l| l.is_empty()) {
+                // YAML takes the indent from the first line: more than 6 spaces keeps them all.
+                return Err(unrecognised(i, line));
+            }
+            body.push(rest);
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    while body.last() == Some(&"") {
+        body.pop();
+    }
+    Ok((body, i))
+}
+
+/// `key: value` or `key:` with a plain YAML key; the value trimmed.
+fn key_value(text: &str) -> Option<(&str, &str)> {
+    let (key, value) = match text.split_once(": ") {
+        Some((k, v)) => (k, v.trim()),
+        None => (text.strip_suffix(':')?, ""),
+    };
+    let plain_key = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    (plain_key && !value.starts_with('#')).then_some((key, value))
+}
+
+/// A value that is complete on its line: not a block scalar, tag or comment, and any quote or
+/// bracket it opens closes at the end of the line.
+fn plain_value(value: &str) -> bool {
+    let closes = |open: char, close: char| {
+        !value.starts_with(open) || (value.len() >= 2 && value.ends_with(close))
+    };
+    !value.is_empty()
+        && !value.starts_with(['|', '>', '!', '&', '*', '#'])
+        && closes('"', '"')
+        && closes('\'', '\'')
+        && closes('[', ']')
+        && closes('{', '}')
+}
+
+fn unrecognised(i: usize, line: &str) -> String {
+    format!(
+        "cloud-init line {}: compact() does not handle `{}`; teach it this shape (with a test) \
+         or keep the recipe to the shapes it knows",
+        i + 1,
+        line.trim()
+    )
 }
 
 fn gzip_base64(bytes: &[u8]) -> Result<String, String> {
@@ -248,6 +339,7 @@ mod tests {
             mail: true,
         })
         .unwrap();
+        assert!(yaml.starts_with("#cloud-config\n"));
         assert_eq!(
             env_line(&yaml, "ARTCRAFT_DOMAIN"),
             "ARTCRAFT_DOMAIN=cloud.example.eu"
@@ -361,5 +453,93 @@ mod tests {
             .1;
         assert!(install.starts_with("#!/usr/bin/env bash\n"));
         assert!(install.ends_with("docker compose -f $root/compose.yaml logs\"\n"));
+    }
+
+    /// The compacted recipe means the same YAML: every key and list item as rendered, and each
+    /// `write_files` entry's decoded content equal to the original block, for all 7 files.
+    #[test]
+    fn compact_keeps_the_parsed_yaml() {
+        use flate2::read::GzDecoder;
+        use serde_yaml::Value;
+        use std::io::Read;
+
+        for mail in [false, true] {
+            let plain = render(&Settings {
+                domain: Some("cloud.example.eu".into()),
+                acme_email: Some("me@example.eu".into()),
+                admin_password: Some(generate_password()),
+                mail,
+            })
+            .unwrap();
+            let want: Value = serde_yaml::from_str(&plain).unwrap();
+            let mut got: Value = serde_yaml::from_str(&compact(&plain).unwrap()).unwrap();
+            let files = got["write_files"].as_sequence_mut().unwrap();
+            assert_eq!(files.len(), 7);
+            for file in files {
+                let file = file.as_mapping_mut().unwrap();
+                let encoding = file.remove("encoding").unwrap();
+                assert_eq!(encoding.as_str(), Some("gz+b64"));
+                let gz = BASE64.decode(file["content"].as_str().unwrap()).unwrap();
+                let mut text = String::new();
+                GzDecoder::new(&gz[..]).read_to_string(&mut text).unwrap();
+                file.insert("content".into(), text.into());
+            }
+            assert_eq!(got, want, "mail={mail}");
+        }
+    }
+
+    #[test]
+    fn compact_rejects_shapes_it_does_not_know() {
+        let entry = |rest: &str| format!("#cloud-config\nwrite_files:\n  - path: /a\n{rest}");
+        let cases = [
+            ("keep-trailing block", entry("    content: |+\n      x\n\n")),
+            ("folded block", entry("    content: >\n      x\n")),
+            ("inline content", entry("    content: x\n")),
+            (
+                "nested keys",
+                entry("    source:\n      uri: https://example.eu/a\n"),
+            ),
+            (
+                "encoding before content",
+                entry("    encoding: b64\n    content: |\n      eA==\n"),
+            ),
+            (
+                "encoding after content",
+                entry("    content: |\n      eA==\n    encoding: b64\n"),
+            ),
+            (
+                "block indented deeper",
+                entry("    content: |\n        x\n"),
+            ),
+            (
+                "two contents",
+                entry("    content: |\n      x\n    content: |\n      y\n"),
+            ),
+            (
+                "comment inside a top-level block",
+                "#cloud-config\nbootcmd: |\n  # kept\n  echo hi\n".into(),
+            ),
+            (
+                "nested top-level mapping",
+                "#cloud-config\napt:\n  sources:\n    x: y\n".into(),
+            ),
+            (
+                "block in a list item",
+                "#cloud-config\nruncmd:\n  - |\n    echo hi\n".into(),
+            ),
+            (
+                "open quote",
+                "#cloud-config\nfinal_message: \"a\n  b\"\n".into(),
+            ),
+            ("no #cloud-config header", "write_files: []\n".into()),
+        ];
+        for (name, yaml) in cases {
+            assert!(compact(&yaml).is_err(), "{name} was accepted:\n{yaml}");
+        }
+        // The shapes it knows still work.
+        let ok = entry("    permissions: \"0600\"\n    content: |-\n      # a line\n\n      x\n# gone\nruncmd:\n  - [bash, /a]\n");
+        let out = compact(&ok).unwrap();
+        assert!(out.starts_with("#cloud-config\nwrite_files:\n- path: /a\n  permissions: \"0600\"\n  encoding: gz+b64\n  content: "), "{out}");
+        assert!(out.ends_with("runcmd:\n  - [bash, /a]\n"), "{out}");
     }
 }

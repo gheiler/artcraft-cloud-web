@@ -14,9 +14,9 @@ pub const MAX_USER_DATA_BYTES: usize = 32 * 1024;
 
 /// x86 only: the artcraftCloud image is built for linux/amd64. Cheapest first. Hetzner often has
 /// no capacity for the cost-optimized CX types, so we fall through to regular-performance ones.
-pub const SERVER_TYPES: [&str; 4] = ["cx23", "cx33", "cpx02", "cpx12"];
-/// EU locations only: Helsinki, Nuremberg, Falkenstein.
-pub const LOCATIONS: [&str; 3] = ["hel1", "nbg1", "fsn1"];
+pub const SERVER_TYPES: [&str; 4] = ["cx23", "cx33", "cpx22", "cpx32"];
+/// EU locations only: Nuremberg, Falkenstein, Helsinki.
+pub const LOCATIONS: [&str; 3] = ["nbg1", "fsn1", "hel1"];
 
 pub struct Hetzner {
     base: String,
@@ -381,10 +381,10 @@ mod tests {
             .unwrap();
         assert_eq!(server.id, 42);
         assert_eq!(server.ipv4.as_deref(), Some("203.0.113.10"));
-        // 3 locations of cx23 failed, then cx33 in hel1 failed, then cx33 in nbg1 worked.
+        // 3 locations of cx23 failed, then cx33 in nbg1 failed, then cx33 in fsn1 worked.
         assert_eq!(
             (server.server_type.as_str(), server.location.as_str()),
-            ("cx33", "nbg1")
+            ("cx33", "fsn1")
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 5);

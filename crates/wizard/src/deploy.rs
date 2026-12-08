@@ -5,7 +5,7 @@ use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use types::saved::{SavedPhase, SavedWizard, LAYOUT, SAVED_VERSION};
+use types::saved::{back_from, step_of, SavedPhase, SavedWizard, LAST_STEP, LAYOUT, SAVED_VERSION};
 use types::{
     dns_plan, normalize_host, valid_domain, CloudInitRecipe, DeployAccepted, DeployMode,
     DeployRequest, DnsPlan, DnsPlanRequest, JobStatus, Port25, Tier, HOSTS,
@@ -354,7 +354,7 @@ pub fn DeployPage() -> impl IntoView {
                         class=move || step_class(step.get(), 4)
                         on:click=move |_| set_step.set(4)
                     >
-                        <span class="n">{move || if step.get() > 4 { "✓" } else { "4" }}</span>
+                        <span class="n">"4"</span>
                         "Deploy & verify"
                     </button>
                     <div class="stepper-foot tiny muted">
@@ -411,7 +411,7 @@ pub fn DeployPage() -> impl IntoView {
                                 </span>
                             </div>
                             <div class="panel-foot">
-                                <span class="tiny muted">"Step 1 of 5"</span>
+                                <span class="tiny muted">{step_of(1)}</span>
                                 <button class="button primary" on:click=move |_| set_step.set(2)>
                                     "Choose a host →"
                                 </button>
@@ -840,7 +840,7 @@ pub fn DeployPage() -> impl IntoView {
 
                             {move || error.get().map(|e| view! { <div class="error-text mt-16">{e}</div> })}
                             {move || matches!(status.get(), Status::Idle | Status::Submitting | Status::Failed(_)).then(|| view! {
-                                <div class="tiny muted mt-16">"Your choices are kept in this browser while you work, so a refresh loses nothing. The API token and the storage keys never are."</div>
+                                <div class="tiny muted mt-16">"Your choices are kept in this browser while you work, so a refresh loses nothing. The API token never is."</div>
                             })}
 
                             <div class="panel-foot">
@@ -849,7 +849,7 @@ pub fn DeployPage() -> impl IntoView {
                                     if !matches!(status.get_untracked(), Status::Running(_) | Status::Up(_)) {
                                         set_status.set(Status::Idle);
                                     }
-                                    set_step.set(4)
+                                    set_step.set(back_from(LAST_STEP))
                                 }>"← Back"</button>
                                 <button
                                     class="button primary"
@@ -887,7 +887,7 @@ fn SavedNote(cleared: ReadSignal<bool>, on_clear: Callback<()>, login: bool) -> 
                 };
                 view! {
                     <span>
-                        {format!("Saved only in this browser, so a refresh or the link in the address bar brings you back here: {what}. Never the API token or the storage keys, and nothing on our server. ")}
+                        {format!("Saved only in this browser, so a refresh or the link in the address bar brings you back here: {what}. Never the API token, and nothing on our server. ")}
                         <a href="/deploy">"Start a new deploy"</a>
                     </span>
                     <button class="button small" on:click=move |_| on_clear.run(())>"Clear saved data"</button>
