@@ -18,6 +18,16 @@ pub const LAYOUT: u8 = 3;
 /// The last wizard step.
 pub const LAST_STEP: u8 = 4;
 
+/// The footer text of a wizard step, e.g. "Step 1 of 4".
+pub fn step_of(step: u8) -> String {
+    format!("Step {step} of {LAST_STEP}")
+}
+
+/// Where a step's "← Back" goes: the step before it (step 1 has nowhere to go).
+pub fn back_from(step: u8) -> u8 {
+    step.saturating_sub(1).max(1)
+}
+
 /// localStorage key for one wizard run.
 pub fn saved_key(id: &str) -> String {
     format!("acw:deploy:{id}")
@@ -90,7 +100,7 @@ impl SavedWizard {
         if s.layout < LAYOUT {
             // Saved before the Storage step existed (layout 1: step 4 was "Deploy") or while it
             // existed (layout 2: step 4 was "Storage" and "Deploy" was 5): both end on "Deploy".
-            if s.step >= 4 {
+            if (4..=5).contains(&s.step) {
                 s.step = LAST_STEP;
             }
             s.layout = LAYOUT;
@@ -207,6 +217,21 @@ mod tests {
         // Steps 1 to 3 are the same in every layout.
         let old3 = oldest.replace("\"step\":4", "\"step\":3");
         assert_eq!(SavedWizard::parse(&old3, id).unwrap().step, 3);
+        // No layout ever had a step past 5: those are garbage, not "Deploy".
+        for bad in [6, 9] {
+            let old = oldest.replace("\"step\":4", &format!("\"step\":{bad}"));
+            assert_eq!(SavedWizard::parse(&old, id), None, "step {bad}");
+        }
+    }
+
+    #[test]
+    fn step_text_and_back() {
+        assert_eq!(LAST_STEP, 4);
+        assert_eq!(step_of(1), "Step 1 of 4");
+        // "← Back" on the last step (Deploy) goes to step 3, never stays put.
+        assert_eq!(back_from(LAST_STEP), 3);
+        assert_eq!(back_from(2), 1);
+        assert_eq!(back_from(1), 1);
     }
 
     #[test]
