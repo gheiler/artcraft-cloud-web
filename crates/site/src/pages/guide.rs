@@ -21,7 +21,7 @@ pub fn GuidePage() -> impl IntoView {
                         <a href="#compose">"3. By hand: Compose + Caddy"</a>
                         <a href="#dns">"4. DNS records"</a>
                         <a href="#mail">"5. Mail & Port 25"</a>
-                        <a href="#storages">"6. Storages: files in a bucket"</a>
+                        <a href="#storages">"6. Storages: files in an S3 bucket"</a>
                         <a href="#backups">"7. Backups"</a>
                     </nav>
 
