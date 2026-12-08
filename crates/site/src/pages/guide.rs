@@ -179,14 +179,33 @@ tls = "starttls"
 
                         <h2 id="backups">"7. Backups"</h2>
                         <p>
-                            "Everything under " <code>"/opt/artcraft/data"</code> " — the SQLite database,
-                            the secret key, mail, and the files (as long as they are on the server's disk
+                            "The app keeps everything under " <code>"/opt/artcraft/data"</code> " — the SQLite
+                            database, the secret key and the files (as long as they are on the server's disk
                             rather than in a bucket). Back it up like any directory:"
                         </p>
                         <pre><code>{r#"rsync -a --delete /opt/artcraft/data/ backup-host:/srv/artcraft/
 # or, on the same box:
 tar czf /var/backups/artcraft-$(date +%F).tgz -C /opt/artcraft data
 "#}</code></pre>
+                        <p>
+                            "Mail is not in there: Stalwart keeps its mailboxes in the Docker volume "
+                            <code>"stalwart-data"</code> " and its settings in " <code>"stalwart-config"</code>
+                            " (on disk as " <code>"artcraft_stalwart-data"</code> " and "
+                            <code>"artcraft_stalwart-config"</code> " when the stack runs from "
+                            <code>"/opt/artcraft"</code> "). Stop Stalwart for a moment so its database is
+                            consistent, archive both volumes through its container, and start it again:"
+                        </p>
+                        <pre><code>{r#"cd /opt/artcraft
+docker compose --profile mail stop stalwart
+docker run --rm --volumes-from artcraft-mail -v /var/backups:/backup alpine \
+  tar czf /backup/artcraft-mail-$(date +%F).tgz -C / var/lib/stalwart etc/stalwart
+docker compose --profile mail start stalwart
+"#}</code></pre>
+                        <p>
+                            "To restore, stop Stalwart, run the same container with "
+                            <code>"tar xzf /backup/artcraft-mail-<date>.tgz -C /"</code>
+                            " instead (the container exists once install.sh has run with mail on), and start it again."
+                        </p>
                         <p>
                             "With an S3 storage, the bucket holds the files but not the accounts: keep the
                             " <code>"/opt/artcraft/data"</code> " backup for the database and secret key, and

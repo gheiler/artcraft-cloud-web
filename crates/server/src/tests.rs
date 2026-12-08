@@ -463,3 +463,29 @@ async fn one_click_with_an_ssh_key_uploads_it_and_uses_it() {
     );
     assert!(user_data.contains("encoding: gz+b64"));
 }
+
+#[test]
+fn guide_backups_name_the_mail_volumes_the_recipe_uses() {
+    // The guide's mail backup leans on these lines of the recipe; if they change, fix the guide.
+    let recipe = crate::cloud_init::TEMPLATE;
+    for line in [
+        "container_name: artcraft-mail",
+        "- stalwart-data:/var/lib/stalwart",
+        "- stalwart-config:/etc/stalwart",
+    ] {
+        assert!(recipe.contains(line), "recipe lost {line:?}");
+    }
+    // No top-level Compose `name:`, so the volumes get the directory's prefix, artcraft_.
+    assert!(
+        !recipe.contains("\n      name:"),
+        "recipe sets a Compose project name"
+    );
+    let guide = site::render_page(site::Page::Guide, 2026);
+    for text in [
+        "artcraft_stalwart-data",
+        "--volumes-from artcraft-mail",
+        "-C / var/lib/stalwart etc/stalwart",
+    ] {
+        assert!(guide.contains(text), "guide lost {text:?}");
+    }
+}
