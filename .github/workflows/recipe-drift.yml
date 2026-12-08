@@ -1,0 +1,30 @@
+# Fails when crates/server/templates/artcraft-cloud.yaml falls behind artcraft-cloud's
+# deploy/cloud-init recipe: drifted from the ref in scripts/cloud-init.ref, pinned to a branch
+# that is gone, or pinned to an older release than the newest one whose image is on ghcr.io.
+# The daily run catches a new artcraft-cloud release even when nothing is pushed here (CD's
+# recipe-ref job only runs after a push to main). Details: scripts/recipe-drift.sh.
+
+name: Recipe drift
+
+on:
+  schedule:
+    - cron: "23 6 * * *" # daily, 06:23 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: cloud-init copy matches artcraft-cloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: test the drift check (offline, fake artcraft-cloud)
+        run: scripts/recipe-drift-test.sh
+      - name: drift check against gheiler/artcraft-cloud
+        run: scripts/recipe-drift.sh

@@ -15,6 +15,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 dest=crates/server/templates/artcraft-cloud.yaml
 repo=gheiler/artcraft-cloud
+# Where raw files come from; tests (scripts/recipe-drift-test.sh) point it at a local server.
+raw=${CLOUD_INIT_RAW:-https://raw.githubusercontent.com/$repo}
 ref=$(tr -d ' \n' <scripts/cloud-init.ref 2>/dev/null || true)
 ref=${ref:-main}
 local_dir=
@@ -40,7 +42,7 @@ if [ -n "$local_dir" ]; then
   cp "$from" "$src"
 else
   from="$repo@$ref"
-  url="https://raw.githubusercontent.com/$repo/$ref/deploy/cloud-init/artcraft-cloud.yaml"
+  url="$raw/$ref/deploy/cloud-init/artcraft-cloud.yaml"
   code=$(curl -sSL -o "$src" -w '%{http_code}' "$url" || true)
   if [ "$code" != 200 ]; then
     echo "deploy/cloud-init/artcraft-cloud.yaml is not on $from (HTTP $code)." >&2

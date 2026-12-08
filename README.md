@@ -59,7 +59,10 @@ install by hand run the same thing. After it changes there, run `scripts/sync-cl
 check against the ref in `scripts/cloud-init.ref` (`main`; a branch while a recipe change waits in
 an artcraft-cloud PR, or a release tag such as `v0.2.0` so the wizard hands out exactly that
 release, whose recipe pins the matching image; see artcraft-cloud `docs/releasing.md`): drift
-fails the build, and a ref without the recipe only warns.
+or a ref without the recipe fails the build. The Recipe drift workflow
+(`scripts/recipe-drift.sh`, daily and on every push and PR) also fails when the ref is a branch
+that no longer exists, or a release tag older than artcraft-cloud's newest release whose image is
+on ghcr.io; each failure prints its fix. `scripts/recipe-drift-test.sh` tests it offline.
 
 **Tokens:** the API token lives only inside the task that creates the server and is dropped when
 it ends; it is never written to disk or logged (`DeployRequest`'s `Debug` redacts it). Jobs, and
